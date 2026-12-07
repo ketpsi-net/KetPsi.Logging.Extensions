@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
@@ -9,6 +10,20 @@ public static class JsonLogValueSerializationContext
 {
     public static JsonSerializerContext? Context { get; set; }
 }
+/// <summary>
+/// Feature guard for System.Text.Json's reflection serializer. NativeAOT and trimmed publishes turn the switch off,
+/// so the trimmer replaces <see cref="IsEnabled"/> with <c>false</c> and removes the reflection path it guards.
+/// </summary>
+internal static class JsonReflection
+{
+    private const string SwitchName = "System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault";
+
+    [FeatureSwitchDefinition(SwitchName)]
+    [FeatureGuard(typeof(RequiresUnreferencedCodeAttribute))]
+    [FeatureGuard(typeof(RequiresDynamicCodeAttribute))]
+    public static bool IsEnabled { get; } = !AppContext.TryGetSwitch(SwitchName, out bool enabled) || enabled;
+}
+
 public readonly struct JsonLogValue<T>(T? value, JsonTypeInfo<T>? typeInfo = null) : ISpanFormattable, IDeferredUtf8Formatter
 {
 
@@ -68,7 +83,9 @@ public readonly struct JsonLogValue<T>(T? value, JsonTypeInfo<T>? typeInfo = nul
 
         if (info is JsonTypeInfo<T> typed) JsonSerializer.Serialize(writer, _value!, typed);
         else if (info != null) JsonSerializer.Serialize(writer, (object?)_value, info);
-        else JsonSerializer.Serialize(writer, _value);
+        else if (JsonReflection.IsEnabled) JsonSerializer.Serialize(writer, _value);
+        else throw new InvalidOperationException(
+            $"No JsonTypeInfo for '{type}'. Add it to a JsonSerializerContext with [JsonSerializable(typeof({type.Name}))] and register the context with UseSerializationContext.");
     }
 
     // ---------------------------------------------------------

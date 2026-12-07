@@ -5,6 +5,7 @@
 		<TargetFrameworks>net9.0;net10.0;net11.0</TargetFrameworks>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
+		<IsAotCompatible>true</IsAotCompatible>
 		<Description>Core interfaces, compile-time interpolated string handlers, and types for KetPsi's zero-allocation logging framework. Bypasses standard object arrays and boxing to enable absolute zero-allocation structured logging in high-throughput .NET applications.</Description>
 	</PropertyGroup>
 
