@@ -6,6 +6,7 @@
 		<TargetFrameworks>net9.0;net10.0;net11.0</TargetFrameworks>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
+		<IsAotCompatible>true</IsAotCompatible>
 		<Description>A hyper-optimized, zero-allocation console logger for .NET. Writes structured logs and interpolated strings directly to standard output streams without heap allocations, boxing, or garbage collection overhead.</Description>
 	</PropertyGroup>
 
