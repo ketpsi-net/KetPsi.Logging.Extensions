@@ -96,6 +96,9 @@ internal unsafe struct OtlpParameterEncoder : ILogParameterWriter
     private int _arenaOffset;
     private int _index;
 
+    /// <summary>Where the next attribute will be written: the start offset plus every byte written so far.</summary>
+    public readonly int Offset => _offset;
+
     public OtlpParameterEncoder(byte* ptr, int offset, int length)
         : this(ptr, offset, length, null)
     {

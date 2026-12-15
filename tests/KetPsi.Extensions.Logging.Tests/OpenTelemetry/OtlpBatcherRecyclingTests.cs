@@ -8,6 +8,7 @@ using KetPsi.Extensions.Logging.OpenTelemetry.Internals;
 
 namespace OpenTelemetry;
 
+[Collection(AllocationMeasurementCollection.Name)]
 public class OtlpBatcherRecyclingTests
 {
     private static readonly byte[] Scope = [0x0A, 0x00];
@@ -46,6 +47,11 @@ public class OtlpBatcherRecyclingTests
             // ~16 records per 64 KB buffer: fill the queue and the in-flight request, then keep producing.
             WriteRecords(batcher, 2_000, 4_000);
             Assert.True(batcher.DroppedBatches > 0);
+
+            // Measure only once every export worker holds a request (blocked in the handler). Until then the queue can
+            // still accept more batches, which take buffers out of circulation, and the next rent has to allocate.
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref handler.Requests) >= batcher.ExportWorkers, TimeSpan.FromSeconds(10)), "The workers never sent.");
+            WriteRecords(batcher, 2_000, 4_000); // refill the queue slots the workers freed
 
             long before = GC.GetAllocatedBytesForCurrentThread();
             WriteRecords(batcher, 2_000, 4_000);

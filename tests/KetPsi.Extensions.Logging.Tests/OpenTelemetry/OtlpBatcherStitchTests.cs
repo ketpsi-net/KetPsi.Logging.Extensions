@@ -217,10 +217,10 @@ public class OtlpBatcherTests
         Span<byte> slice = batcher.Reserve(48, TestScope, out BufferState state);
         Assert.Equal(48, slice.Length);
         Assert.Equal(48, state.BytesWritten);
-        Assert.Equal(1, Volatile.Read(ref state.PendingWriters));
+        Assert.Equal(1, state.PendingWriters);
 
         batcher.Commit(state);
-        Assert.Equal(0, Volatile.Read(ref state.PendingWriters));
+        Assert.Equal(0, state.PendingWriters);
     }
 
     [Fact]

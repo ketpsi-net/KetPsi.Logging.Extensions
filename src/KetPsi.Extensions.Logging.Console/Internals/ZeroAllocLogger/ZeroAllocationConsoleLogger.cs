@@ -39,25 +39,42 @@ internal sealed class ZeroAllocationConsoleLogger(
     // Always returns true (unless None), relying on the outer Microsoft wrapper for appsettings.json rule filtering
     public bool IsEnabled(LogLevel logLevel) => logLevel != LogLevel.None;
 
+    [ThreadStatic]
+    private static ArrayBufferWriter<byte>? _tsScopeBuffer;
+
     public IDisposable? BeginScope<TState>(TState state) where TState : notnull
     {
-        var node = ScopeNodePool.Rent();
-        node.Parent = ScopeContext.Current;
-
-        // Generated states render through the AOT-safe dispatcher (no reflection, no boxing).
-        if (!StructuredLogStateDispatcher.TryFormatTo(ref state, node.Buffer))
+        // Take ownership: rendering the state can log or open a scope on this thread.
+        var scratch = _tsScopeBuffer ?? new ArrayBufferWriter<byte>(256);
+        _tsScopeBuffer = null;
+        byte[] text;
+        try
         {
-            if (typeof(TState) == typeof(string))
+            scratch.ResetWrittenCount();
+
+            // Generated states render through the AOT-safe dispatcher (no reflection, no boxing).
+            if (!StructuredLogStateDispatcher.TryFormatTo(ref state, scratch))
             {
-                string str = System.Runtime.CompilerServices.Unsafe.As<TState, string>(ref System.Runtime.CompilerServices.Unsafe.AsRef(in state));
-                WriteString(node.Buffer, str);
+                if (typeof(TState) == typeof(string))
+                {
+                    string str = System.Runtime.CompilerServices.Unsafe.As<TState, string>(ref System.Runtime.CompilerServices.Unsafe.AsRef(in state));
+                    WriteString(scratch, str);
+                }
+                else
+                {
+                    WriteString(scratch, state.ToString() ?? string.Empty);
+                }
             }
-            else
-            {
-                WriteString(node.Buffer, state.ToString() ?? string.Empty);
-            }
+
+            text = scratch.WrittenSpan.ToArray();
+        }
+        finally
+        {
+            _tsScopeBuffer = scratch;
         }
 
+        // One immutable node per scope, never pooled: a disposed scope can still be referenced (see ScopeNode).
+        var node = new ScopeNode(ScopeContext.Current, text);
         ScopeContext.Current = node;
         return node;
     }

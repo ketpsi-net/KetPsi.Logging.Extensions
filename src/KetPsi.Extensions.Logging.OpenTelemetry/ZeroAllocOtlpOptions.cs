@@ -14,6 +14,27 @@ namespace KetPsi.Extensions.Logging.OpenTelemetry
         /// the message on the calling thread (attributes still carry every value).
         /// </summary>
         IZeroAllocOtlpOptionsBuilder IncludeFormattedMessage(bool include = true);
+
+        /// <summary>
+        /// Adds an HTTP header to every export request, for example <c>Authorization</c> or a vendor API key. A header
+        /// set here replaces one with the same name from configuration or <c>OTEL_EXPORTER_OTLP_HEADERS</c>.
+        /// </summary>
+        IZeroAllocOtlpOptionsBuilder AddHeader(string name, string value)
+            => throw new NotSupportedException($"{GetType().Name} does not support {nameof(AddHeader)}.");
+
+        /// <summary>
+        /// How long one export request may take before it is abandoned and retried. Defaults to 10 seconds, as the
+        /// OpenTelemetry specification recommends.
+        /// </summary>
+        IZeroAllocOtlpOptionsBuilder SetTimeout(TimeSpan timeout)
+            => throw new NotSupportedException($"{GetType().Name} does not support {nameof(SetTimeout)}.");
+
+        /// <summary>
+        /// Configures the exporter's own <see cref="System.Net.Http.SocketsHttpHandler"/>: TLS options and client
+        /// certificates (<c>SslOptions</c>), a proxy, connection limits. Called once, when the provider is created.
+        /// </summary>
+        IZeroAllocOtlpOptionsBuilder ConfigureHttpHandler(Action<System.Net.Http.SocketsHttpHandler> configure)
+            => throw new NotSupportedException($"{GetType().Name} does not support {nameof(ConfigureHttpHandler)}.");
     }
     internal class ZeroAllocOtlpOptionsBuilder : IZeroAllocOtlpOptionsBuilder
     {
@@ -70,6 +91,29 @@ namespace KetPsi.Extensions.Logging.OpenTelemetry
             return this;
         }
 
+        public IZeroAllocOtlpOptionsBuilder AddHeader(string name, string value)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            ArgumentNullException.ThrowIfNull(value);
+            _options.Headers[name] = value;
+            return this;
+        }
+
+        public IZeroAllocOtlpOptionsBuilder SetTimeout(TimeSpan timeout)
+        {
+            if (timeout <= TimeSpan.Zero && timeout != System.Threading.Timeout.InfiniteTimeSpan)
+                throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "The export timeout must be positive.");
+            _options.Timeout = timeout;
+            return this;
+        }
+
+        public IZeroAllocOtlpOptionsBuilder ConfigureHttpHandler(Action<System.Net.Http.SocketsHttpHandler> configure)
+        {
+            ArgumentNullException.ThrowIfNull(configure);
+            _options.ConfigureHttpHandler += configure;
+            return this;
+        }
+
         internal ZeroAllocOtlpOptions Build()
         {
             AddDefaultResources();
@@ -93,5 +137,13 @@ namespace KetPsi.Extensions.Logging.OpenTelemetry
         public bool? IncludeFormattedMessage { get; set; }
 
         public byte[] Resources { get; set; } = [];
+
+        /// <summary>Headers set in code; they override headers from configuration and the environment.</summary>
+        public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Null when not set in code.</summary>
+        public TimeSpan? Timeout { get; set; }
+
+        public Action<System.Net.Http.SocketsHttpHandler>? ConfigureHttpHandler { get; set; }
     }
 }

@@ -83,6 +83,8 @@ This package is typically consumed implicitly by the specific KetPsi logger impl
 </PropertyGroup>
 ```
 
+Build with the .NET 9 SDK (9.0.100) or later, or the .NET 11 SDK to target `net11.0`. The source generator needs Roslyn 4.12, which those SDKs include.
+
 Once configured, standard string interpolation is transformed into a zero-allocation operation:
 
 ```csharp
@@ -113,6 +115,8 @@ Mask credit cards, tokens, or personal identifiers without creating temporary su
 logger.LogInformation($"Payment processed on card {cardNumber:@Card:mask:4..8}");
 // Output: Payment processed on card 4532****1092
 ```
+
+Masking fails closed: when the range would hide nothing for a value, the whole value is masked. `{pin:@Pin:mask}` keeps the last 4 characters visible, so a 4-digit PIN or a 3-digit CVV is written as `****` or `***`, never in clear. A constant range that can never hide anything, such as `mask:5..2`, also gets warning `KPL004` at build time.
 
 ---
 
