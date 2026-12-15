@@ -104,6 +104,8 @@ The OTLP exporter binds `Logging:OpenTelemetry`:
 - Batches are flushed every 2 s, or sooner when a 64 KB buffer fills. Batch buffers are recycled, so the logging thread allocates nothing.
 - `IncludeFormattedMessage(false)` (or `"IncludeFormattedMessage": false` in config) sends the message template as the body instead of the rendered message. This is the OpenTelemetry SDK's default and saves about a third of the per-log CPU. Values are still sent as attributes.
 - When the collector can't keep up and the export queue is full, records are dropped *before* encoding (cheap), matching the SDK's batch processor.
+- Authentication: `AddHeader("Authorization", "...")` in code, `Logging:OpenTelemetry:Headers:{name}` in config, or the standard `OTEL_EXPORTER_OTLP_HEADERS` variable. Code wins over config, config over the environment.
+- `SetTimeout(...)` (or `Logging:OpenTelemetry:Timeout` in milliseconds, or `OTEL_EXPORTER_OTLP_TIMEOUT`) bounds each export request; the default is 10 s. `ConfigureHttpHandler(h => ...)` configures TLS, client certificates or a proxy.
 
 ## 3. Writing log calls
 

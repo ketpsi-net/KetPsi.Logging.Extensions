@@ -41,6 +41,9 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     private readonly byte[] _cachedResourceBytes = [];
     private readonly ConcurrentDictionary<string, byte[]> _scopeBytesCache = new(StringComparer.Ordinal);
 
+    /// <summary>The client the worker sends with (tests).</summary>
+    internal HttpClient HttpClient => _httpClient;
+
     /// <summary>Batches handed to the HTTP worker (diagnostics).</summary>
     internal long EnqueuedBatches => Interlocked.Read(ref _enqueuedBatches);
 
