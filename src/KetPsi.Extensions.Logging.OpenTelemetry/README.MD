@@ -107,6 +107,7 @@ The exporter cannot log its own failures through `ILogger`, because that would l
 | `ExportFailed` | Error | A batch was not delivered (status code, reason, attempts). |
 | `ExportRetrying` | Warning | A send failed with a retryable outcome and will be retried. |
 | `BatchDropped` | Warning | The export queue was full, so a batch was dropped. |
+| `RecordDiscarded` | Error | A record failed to encode (for example, a value threw while it was written). That record is left out; the rest of its batch is still sent. |
 
 To watch them in a running process:
 
