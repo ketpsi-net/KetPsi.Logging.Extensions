@@ -175,7 +175,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
             if (newSegment) _active.StartSegment(scopeBytes);
 
             stateRef = _active;
-            Interlocked.Increment(ref stateRef.PendingWriters);
+            stateRef.AddWriter();
 
             var slice = stateRef.Array.AsSpan(stateRef.BytesWritten, requiredSize);
             stateRef.BytesWritten += requiredSize;
@@ -190,9 +190,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Commit(BufferState stateRef)
     {
-        int remaining = Interlocked.Decrement(ref stateRef.PendingWriters);
-
-        if (remaining == 0 && stateRef.IsRetired)
+        if (stateRef.RemoveWriter())
         {
             Dispatch(stateRef);
         }
@@ -219,22 +217,18 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     private void RetireActive()
     {
         var retired = _active;
-        retired.IsRetired = true;
-        Thread.MemoryBarrier();
-
-        if (Volatile.Read(ref retired.PendingWriters) == 0)
+        if (retired.Retire())
         {
             Dispatch(retired);
         }
     }
 
     /// <summary>
-    /// Queues a retired buffer for export exactly once. Both the retiring thread and the last committing writer
-    /// can observe "retired with no pending writers", so the claim is atomic.
+    /// Queues a retired buffer for export. Called exactly once per buffer lifetime, by the one thread that
+    /// <see cref="BufferState.Retire"/> or <see cref="BufferState.RemoveWriter"/> made its owner.
     /// </summary>
     private void Dispatch(BufferState state)
     {
-        if (Interlocked.Exchange(ref state.Dispatched, 1) != 0) return;
 
         if (state.BytesWritten == 0)
         {
