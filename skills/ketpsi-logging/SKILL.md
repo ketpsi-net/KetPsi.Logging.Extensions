@@ -178,6 +178,8 @@ builder.Logging.AddZeroAllocConsole(c => c.UseSerializationContext(AppJsonContex
 
 The generator wires the context into every `:json` call site and also sets it as the runtime default. Without a context, `:json` falls back to reflection-based `JsonSerializer.Serialize`. That fallback fails under NativeAOT and is the only source of KetPsi's own trim/AOT warnings. Every type you log with `:json` must be registered on the context.
 
+A value that cannot be serialized never makes the log call throw: a type missing from the context under NativeAOT, a reference cycle, or a throwing getter is logged as the JSON string `"<json error: {ExceptionType}: {message}>"`. Search your logs for `json error` to find such call sites.
+
 ### NativeAOT and trimming
 
 The packages are NativeAOT-safe. Generated code registers each log-state type and each logged value type in a module initializer, so the providers never use `MakeGenericMethod` or other runtime reflection. Both providers read `Logging:Console` / `Logging:OpenTelemetry` explicitly rather than through the reflection binder, so `appsettings.json` settings apply under AOT too. The only remaining KetPsi trim/AOT warning comes from the `:json` reflection fallback; registering a serializer context fixes it.
