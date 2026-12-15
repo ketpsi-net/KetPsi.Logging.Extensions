@@ -365,6 +365,9 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
         return startFromEnd ? s <= e : s >= e;
     }
 
+    private const string PropertyType = "global::System.Collections.Generic.KeyValuePair<string, object>";
+    private const string PropertyListType = "global::System.Collections.Generic.IReadOnlyList<" + PropertyType + ">";
+
     private static string DeriveName(ExpressionSyntax expression, int index) => Unparenthesize(expression) switch
     {
         IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
@@ -514,7 +517,9 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
         }
 
         // 1. STATE STRUCT
-        sb.AppendLine($"        internal readonly struct {structName} : {AbstractionsNs}.IDeferredUtf8Formatter, {AbstractionsNs}.IStructuredLogState");
+        // Also a MEL-style property list, so providers that are not KetPsi-aware (Serilog, Application Insights, the
+        // OpenTelemetry SDK) get named values and {OriginalFormat}. It boxes only when such a provider enumerates it.
+        sb.AppendLine($"        internal readonly struct {structName} : {AbstractionsNs}.IDeferredUtf8Formatter, {AbstractionsNs}.IStructuredLogState, {PropertyListType}");
         sb.AppendLine("        {");
 
         foreach (var arg in args) sb.AppendLine($"            private readonly {AbstractionsNs}.LogParameter<{GetWrapperType(arg)}> _arg{arg.Index};");
@@ -599,6 +604,31 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
         sb.AppendLine("                FormatTo(buffer);");
         sb.AppendLine("                return global::System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);");
         sb.AppendLine("            }");
+        sb.AppendLine();
+
+        // The property list for providers that are not KetPsi-aware: each value under its name, then {OriginalFormat},
+        // like MEL's own state. Masked and JSON values are handed over as their rendered text, never the raw value.
+        sb.AppendLine($"            public int Count => {args.Count + 1};");
+        sb.AppendLine();
+        sb.AppendLine($"            public {PropertyType} this[int index] => index switch");
+        sb.AppendLine("            {");
+        foreach (var arg in args)
+        {
+            string value = arg.Kind is LogPartKind.Mask or LogPartKind.Json or LogPartKind.JsonIndexed
+                ? $"_arg{arg.Index}.Value.ToString()"
+                : $"_arg{arg.Index}.Value";
+            sb.AppendLine($"                {arg.Index} => new {PropertyType}(_arg{arg.Index}.Name, (object){value}),");
+        }
+        sb.AppendLine($"                {args.Count} => new {PropertyType}(\"{{OriginalFormat}}\", {template}),");
+        sb.AppendLine("                _ => throw new global::System.ArgumentOutOfRangeException(nameof(index)),");
+        sb.AppendLine("            };");
+        sb.AppendLine();
+        sb.AppendLine($"            public global::System.Collections.Generic.IEnumerator<{PropertyType}> GetEnumerator()");
+        sb.AppendLine("            {");
+        sb.AppendLine("                for (int i = 0; i < Count; i++) yield return this[i];");
+        sb.AppendLine("            }");
+        sb.AppendLine();
+        sb.AppendLine("            global::System.Collections.IEnumerator global::System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();");
 
         sb.AppendLine("        }");
         sb.AppendLine();

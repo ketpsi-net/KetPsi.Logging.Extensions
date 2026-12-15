@@ -48,7 +48,13 @@ public readonly struct MaskedString(string value, Index start, Index end) : ISpa
     }
 
     public string ToString(string? format, IFormatProvider? formatProvider) => ToString();
-    public override string ToString() => "MaskedString fallback";
+    /// <summary>The masked text (allocates; sinks use <see cref="FormatTo"/>). Never the unmasked value.</summary>
+    public override string ToString()
+    {
+        var buffer = new ArrayBufferWriter<byte>(64);
+        FormatTo(buffer);
+        return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
 
     /// <summary>
     /// Replaces <c>[start..end)</c> of the first <paramref name="length"/> characters with <c>*</c>. Fails closed: when
