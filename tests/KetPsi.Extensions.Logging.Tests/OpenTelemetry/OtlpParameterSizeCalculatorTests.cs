@@ -167,7 +167,7 @@ public class OtlpParameterSizeCalculatorAndEncoderTests
         var calc = new OtlpParameterSizeCalculator();
         calc.Write(new LogParameter<DateTime>("timestamp", dt));
 
-        Assert.Equal(ExpectedStringSize("timestamp", dt.ToString()), calc.TotalSize);
+        Assert.Equal(ExpectedStringSize("timestamp", dt.ToString(System.Globalization.CultureInfo.InvariantCulture)), calc.TotalSize);
     }
 
     // ------------------------------------------------------------------
