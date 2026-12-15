@@ -3,6 +3,7 @@
   <PropertyGroup>
     <TargetFrameworks>net11.0</TargetFrameworks>
     <OutputType>Exe</OutputType>
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
 	  <InterceptorsPreviewNamespaces>$(InterceptorsNamespaces);KetPsi.Extensions.Logging</InterceptorsPreviewNamespaces>
   </PropertyGroup>
 
