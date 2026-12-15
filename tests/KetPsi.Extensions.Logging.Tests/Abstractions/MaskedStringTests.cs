@@ -138,11 +138,11 @@ namespace Abstractions
         // ---------- ToString fallback ----------
 
         [Fact]
-        public void ToString_ReturnsFallbackMessage()
+        public void ToString_ReturnsTheMaskedText()
         {
-            var m = new MaskedString("secret", 0, 6);
-            Assert.Equal("MaskedString fallback", m.ToString());
-            Assert.Equal("MaskedString fallback", m.ToString(null, null));
+            var m = new MaskedString("secret", 0, 3);
+            Assert.Equal("***ret", m.ToString());
+            Assert.Equal("***ret", m.ToString(null, null));
         }
 
         // ---------- IDeferredUtf8Formatter ----------

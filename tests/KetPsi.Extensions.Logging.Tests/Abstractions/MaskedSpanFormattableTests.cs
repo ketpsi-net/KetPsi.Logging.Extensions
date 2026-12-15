@@ -115,10 +115,11 @@ namespace Abstractions
         // ---------- ToString fallback ----------
 
         [Fact]
-        public void ToString_ReturnsFallback()
+        public void ToString_ReturnsTheMaskedText()
         {
             var m = new MaskedSpanFormattable<int>(42, 0, 1);
-            Assert.Equal("MaskedSpanFormattable fallback", m.ToString());
+            Assert.Equal("*2", m.ToString());
+            Assert.Equal("*2", m.ToString(null, null));
         }
 
         // ---------- Index edge cases (shared with MaskedString) ----------

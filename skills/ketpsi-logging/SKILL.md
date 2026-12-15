@@ -196,6 +196,10 @@ The packages are NativeAOT-safe. Generated code registers each log-state type an
 | `attributes.exception.type` / `exception.message` | When an exception is passed |
 | `trace_id` / `span_id` | From `Activity.Current` |
 
+### Other logging providers
+
+Providers that are not KetPsi-aware (Serilog, Application Insights, the OpenTelemetry SDK, MEL's own console) still receive structured data from intercepted calls: the state is also an `IReadOnlyList<KeyValuePair<string, object?>>` with each value under its name plus `{OriginalFormat}`, like MEL's own state. Masked and `:json` values appear as their rendered text, never as the raw value. Only those providers box the state; KetPsi's own sinks never enumerate it.
+
 ## 5. Verifying it works
 
 - Set `EmitCompilerGeneratedFiles=true` and look for `obj/<cfg>/<tfm>/generated/KetPsi.Extensions.Logging.Generator/.../<Namespace_Class>_LogInterceptors.g.cs`. Each intercepted call shows up there as an `[InterceptsLocation]` method plus a matching `LogState_N` struct.
