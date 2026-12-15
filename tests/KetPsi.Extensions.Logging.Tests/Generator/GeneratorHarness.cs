@@ -9,6 +9,7 @@ using KetPsi.Extensions.Logging.Generator;
 
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace Generator;
@@ -32,6 +33,38 @@ internal static class GeneratorHarness
         paths.Add(typeof(IStructuredLogState).Assembly.Location);
         return paths.Where(File.Exists).Select(p => (MetadataReference)MetadataReference.CreateFromFile(p)).ToArray();
     });
+
+    /// <summary>
+    /// Stands in for Razor or any other generator: adds a source the KetPsi generator never sees. (A post-initialization
+    /// output would not do: those are added before generators run, so every generator sees them.)
+    /// </summary>
+    private sealed class OtherGenerator(string source) : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+            => context.RegisterSourceOutput(context.CompilationProvider, (c, _) => c.AddSource("Other.g.cs", source));
+    }
+
+    /// <summary>
+    /// Runs the generator (plus, optionally, another generator producing <paramref name="otherGeneratedSource"/>) and
+    /// then <see cref="NotInterceptedCallAnalyzer"/> on the result, like a real build. Returns the analyzer's diagnostics.
+    /// </summary>
+    public static ImmutableArray<Diagnostic> RunAnalyzer(string source, string? otherGeneratedSource = null)
+    {
+        var parseOptions = new CSharpParseOptions(LanguageVersion.Preview)
+            .WithFeatures([new("InterceptorsNamespaces", "KetPsi.Extensions.Logging")]);
+        var compilation = CSharpCompilation.Create(
+            "AnalyzerHarness",
+            [CSharpSyntaxTree.ParseText(source, parseOptions, path: "Test.cs")],
+            References.Value,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+
+        var generators = new List<ISourceGenerator> { new ZeroAllocLoggerGenerator().AsSourceGenerator() };
+        if (otherGeneratedSource != null) generators.Add(new OtherGenerator(otherGeneratedSource).AsSourceGenerator());
+        CSharpGeneratorDriver.Create(generators, parseOptions: parseOptions)
+            .RunGeneratorsAndUpdateCompilation(compilation, out var output, out _);
+
+        return output.WithAnalyzers([new NotInterceptedCallAnalyzer()]).GetAnalyzerDiagnosticsAsync().GetAwaiter().GetResult();
+    }
 
     public static Result Run(string source)
     {
