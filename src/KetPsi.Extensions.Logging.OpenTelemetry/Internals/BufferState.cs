@@ -17,12 +17,34 @@ namespace KetPsi.Extensions.Logging.OpenTelemetry.Internals
         /// <summary>Whether the batcher keeps this buffer for reuse (standard capacity) or releases it after use.</summary>
         public bool Pooled { get; } = pooled;
 
+        /// <summary>Segments one buffer can hold before a category change has to retire it.</summary>
+        public const int MaxSegments = 128;
+
         /// <summary>
-        /// InstrumentationScope envelope used for this buffer (scope.name = logger category).
-        /// Set on the first Reserve that owns the buffer; subsequent writes with a different
-        /// scope force a flush so each ScopeLogs group stays homogeneous.
+        /// Runs of consecutive records from one logger category. Each segment starts at
+        /// <see cref="SegmentStarts"/>[i] and ends where the next one starts (the last one at
+        /// <see cref="BytesWritten"/>); <see cref="SegmentScopes"/>[i] is its cached InstrumentationScope envelope
+        /// (scope.name = category). Records from several categories share a buffer, and the batcher groups the
+        /// segments into one ScopeLogs per category when it sends the buffer. The arrays are allocated once per
+        /// buffer, so starting a segment never allocates.
         /// </summary>
-        public byte[]? ScopeBytes;
+        public readonly int[] SegmentStarts = new int[MaxSegments];
+
+        /// <inheritdoc cref="SegmentStarts"/>
+        public readonly byte[]?[] SegmentScopes = new byte[]?[MaxSegments];
+
+        public int SegmentCount;
+
+        /// <summary>The scope envelope of the segment being written, or null before the first record.</summary>
+        public byte[]? CurrentScope => SegmentCount == 0 ? null : SegmentScopes[SegmentCount - 1];
+
+        /// <summary>Starts a segment at the current write position (caller holds the batcher's lock).</summary>
+        public void StartSegment(byte[] scopeBytes)
+        {
+            SegmentStarts[SegmentCount] = BytesWritten;
+            SegmentScopes[SegmentCount] = scopeBytes;
+            SegmentCount++;
+        }
 
         public void Reset()
         {
@@ -30,7 +52,7 @@ namespace KetPsi.Extensions.Logging.OpenTelemetry.Internals
             PendingWriters = 0;
             IsRetired = false;
             Dispatched = 0;
-            ScopeBytes = null;
+            SegmentCount = 0;
         }
 
         public void Release()

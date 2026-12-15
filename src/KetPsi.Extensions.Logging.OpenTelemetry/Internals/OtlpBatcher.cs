@@ -140,19 +140,19 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         {
             _spinLock.Enter(ref lockTaken);
 
-            // Retire when full or when logger category (scope) changes
-            bool scopeChanged = _active.ScopeBytes is not null
-                && !ReferenceEquals(_active.ScopeBytes, scopeBytes)
-                && _active.BytesWritten > 0;
-
-            if (scopeChanged || _active.BytesWritten + requiredSize > _active.Array.Length)
+            // A category change starts a new segment in the same buffer (one ScopeLogs per category is built
+            // when the buffer is sent). Retire only when the buffer or its segment table is full.
+            bool newSegment = !ReferenceEquals(_active.CurrentScope, scopeBytes);
+            if (_active.BytesWritten + requiredSize > _active.Array.Length
+                || (newSegment && _active.SegmentCount == BufferState.MaxSegments))
             {
                 RetireActive();
                 // A record larger than a standard buffer gets a dedicated (non-pooled) one.
                 _active = RentBuffer(Math.Max(BufferCapacity, requiredSize));
+                newSegment = true;
             }
 
-            _active.ScopeBytes ??= scopeBytes;
+            if (newSegment) _active.StartSegment(scopeBytes);
 
             stateRef = _active;
             Interlocked.Increment(ref stateRef.PendingWriters);
@@ -223,7 +223,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         }
 
         Interlocked.Increment(ref _queuedBatches);
-        if (_channel.Writer.TryWrite(new BatchPayload(state.Array, state.BytesWritten, state.ScopeBytes ?? [], state)))
+        if (_channel.Writer.TryWrite(new BatchPayload(state.Array, state.BytesWritten, [], state)))
         {
             Interlocked.Increment(ref _exportedBatches);
         }
@@ -269,6 +269,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         state.Release();
     }
 
+    /// <summary>Request size for a single-category batch (one ScopeLogs).</summary>
     internal int CalculateTotalRequestSize(int batchLength, int scopeSize)
     {
         int resourceSize = _cachedResourceBytes.Length;
@@ -282,16 +283,73 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         return 1 + ProtobufMath.GetVarIntSize((ulong)resourceLogsPayload) + resourceLogsPayload;
     }
 
+    // ------------------------------------------------------------------
+    // A batch is a list of segments (consecutive records of one category). The request carries one ScopeLogs per
+    // distinct category, in order of first appearance, holding that category's segments back to back.
+    // A payload without a segmented owner (tests) is one segment with the payload's ScopeBytes.
+    // ------------------------------------------------------------------
+
+    private static bool IsSegmented(in BatchPayload batch) => batch.Owner is { SegmentCount: > 0 };
+
+    private static int SegmentCount(in BatchPayload batch) => IsSegmented(batch) ? batch.Owner!.SegmentCount : 1;
+
+    private static byte[] SegmentScope(in BatchPayload batch, int i)
+        => IsSegmented(batch) ? batch.Owner!.SegmentScopes[i]! : batch.ScopeBytes;
+
+    private static int SegmentStart(in BatchPayload batch, int i) => IsSegmented(batch) ? batch.Owner!.SegmentStarts[i] : 0;
+
+    private static int SegmentEnd(in BatchPayload batch, int i)
+        => IsSegmented(batch) && i + 1 < batch.Owner!.SegmentCount ? batch.Owner.SegmentStarts[i + 1] : batch.Length;
+
+    /// <summary>True when segment <paramref name="i"/> is the first of its category (it opens a ScopeLogs).</summary>
+    private static bool OpensScopeLogs(in BatchPayload batch, int i)
+    {
+        byte[] scope = SegmentScope(batch, i);
+        for (int j = 0; j < i; j++)
+        {
+            if (ReferenceEquals(SegmentScope(batch, j), scope)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Total record bytes of the category of segment <paramref name="first"/>, from that segment on.</summary>
+    private static int CategoryRecordsLength(in BatchPayload batch, int first)
+    {
+        byte[] scope = SegmentScope(batch, first);
+        int total = 0;
+        for (int k = first; k < SegmentCount(batch); k++)
+        {
+            if (ReferenceEquals(SegmentScope(batch, k), scope)) total += SegmentEnd(batch, k) - SegmentStart(batch, k);
+        }
+        return total;
+    }
+
+    private static int ScopeLogsSize(in BatchPayload batch)
+    {
+        int total = 0;
+        for (int i = 0; i < SegmentCount(batch); i++)
+        {
+            if (!OpensScopeLogs(batch, i)) continue;
+            int payload = SegmentScope(batch, i).Length + CategoryRecordsLength(batch, i);
+            total += 1 + ProtobufMath.GetVarIntSize((ulong)payload) + payload;
+        }
+        return total;
+    }
+
+    internal int CalculateTotalRequestSize(in BatchPayload batch)
+    {
+        int resourceSize = _cachedResourceBytes.Length;
+        int resourceEnvelope = 1 + ProtobufMath.GetVarIntSize((ulong)resourceSize) + resourceSize;
+        int resourceLogsPayload = resourceEnvelope + ScopeLogsSize(batch);
+
+        return 1 + ProtobufMath.GetVarIntSize((ulong)resourceLogsPayload) + resourceLogsPayload;
+    }
+
     internal int StitchNetworkPayload(BatchPayload batch, byte[] networkBuffer)
     {
         int resourceSize = _cachedResourceBytes.Length;
-        int scopeSize = batch.ScopeBytes.Length;
-
-        int scopeLogsPayloadSize = scopeSize + batch.Length;
-        int scopeLogsEnvelopeSize = 1 + ProtobufMath.GetVarIntSize((ulong)scopeLogsPayloadSize) + scopeLogsPayloadSize;
-
         int resourceEnvelopeSize = 1 + ProtobufMath.GetVarIntSize((ulong)resourceSize) + resourceSize;
-        int resourceLogsPayloadSize = resourceEnvelopeSize + scopeLogsEnvelopeSize;
+        int resourceLogsPayloadSize = resourceEnvelopeSize + ScopeLogsSize(batch);
 
         var writer = new ZeroAllocProtobufWriter(networkBuffer);
 
@@ -304,15 +362,27 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         writer.WriteVarInt((ulong)resourceSize);
         writer.WriteRawBytes(_cachedResourceBytes);
 
-        // ResourceLogs.scope_logs = 2
-        writer.WriteTag(2, 2);
-        writer.WriteVarInt((ulong)scopeLogsPayloadSize);
+        int segments = SegmentCount(batch);
+        for (int i = 0; i < segments; i++)
+        {
+            if (!OpensScopeLogs(batch, i)) continue;
+            byte[] scope = SegmentScope(batch, i);
 
-        // ScopeLogs.scope (InstrumentationScope.name = logger category)
-        writer.WriteRawBytes(batch.ScopeBytes);
+            // ResourceLogs.scope_logs = 2
+            writer.WriteTag(2, 2);
+            writer.WriteVarInt((ulong)(scope.Length + CategoryRecordsLength(batch, i)));
 
-        // ScopeLogs.log_records
-        writer.WriteRawBytes(batch.Buffer.AsSpan(0, batch.Length));
+            // ScopeLogs.scope (InstrumentationScope.name = logger category)
+            writer.WriteRawBytes(scope);
+
+            // ScopeLogs.log_records: every segment of this category, in write order
+            for (int k = i; k < segments; k++)
+            {
+                if (!ReferenceEquals(SegmentScope(batch, k), scope)) continue;
+                int start = SegmentStart(batch, k);
+                writer.WriteRawBytes(batch.Buffer.AsSpan(start, SegmentEnd(batch, k) - start));
+            }
+        }
 
         return writer.BytesWritten;
     }
@@ -331,7 +401,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
                     Interlocked.Decrement(ref _queuedBatches);
                     try
                     {
-                        int totalRequestSize = CalculateTotalRequestSize(batch.Length, batch.ScopeBytes.Length);
+                        int totalRequestSize = CalculateTotalRequestSize(batch);
                         if (_networkBuffer.Length < totalRequestSize)
                             _networkBuffer = new byte[Math.Max(totalRequestSize, BufferCapacity * 2)];
                         int bytesWritten = StitchNetworkPayload(batch, _networkBuffer);
