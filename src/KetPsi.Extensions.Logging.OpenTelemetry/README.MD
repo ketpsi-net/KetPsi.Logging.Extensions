@@ -47,6 +47,26 @@ Or configure the endpoint in `appsettings.json`:
 }
 ```
 
+## Authentication, timeout and TLS
+
+```csharp
+builder.Logging.AddZeroAllocOtlp(opt => opt
+    .UseEndpoint("https://otlp.example.com/v1/logs")
+    .AddHeader("Authorization", $"ApiKey {apiKey}")   // sent with every export request
+    .SetTimeout(TimeSpan.FromSeconds(5))                // per request; the default is 10 s
+    .ConfigureHttpHandler(handler =>                    // the exporter's own SocketsHttpHandler
+        handler.SslOptions.ClientCertificates = [clientCertificate]));
+```
+
+Headers and the timeout can also be configured without code:
+
+| Source | Headers | Timeout |
+|---|---|---|
+| Environment (OpenTelemetry standard) | `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS` (`name1=value1,name2=value2`, URL-encoded values) | `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT` (milliseconds) |
+| `appsettings.json` | `Logging:OpenTelemetry:Headers:{name}` | `Logging:OpenTelemetry:Timeout` (milliseconds or `00:00:30`) |
+
+Configuration overrides the environment, and code overrides both (headers are merged by name). Keep secrets such as API keys out of `appsettings.json`: use environment variables or a secret store.
+
 ## OTLP payload shape (aligned with the standard .NET exporter)
 
 | Field | Source |
