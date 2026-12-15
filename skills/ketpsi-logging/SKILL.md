@@ -98,6 +98,7 @@ The OTLP exporter binds `Logging:OpenTelemetry`:
 
 - The default endpoint is `http://localhost:4318/v1/logs`. OTLP/**HTTP** protobuf is the only transport (no gRPC).
 - `UseEndpoint(...)` in code takes precedence over the `Endpoint` setting.
+- The endpoint must be an absolute `http`/`https` URL (startup fails otherwise). A base URL without a path (`http://collector:4318`) gets `/v1/logs` appended; a URL with a path is used as given.
 - Resources from code and from config are merged. If both set the same key, the value from code wins.
 - Empty resource keys are dropped.
 - Default resources `telemetry.sdk.*` and `data_stream.type=logs` are added automatically.

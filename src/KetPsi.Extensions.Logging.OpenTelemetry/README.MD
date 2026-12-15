@@ -47,6 +47,8 @@ Or configure the endpoint in `appsettings.json`:
 }
 ```
 
+The endpoint must be an absolute `http` or `https` URL; anything else fails at startup with a message that says so. A URL without a path, such as `http://collector:4318`, gets the OTLP logs path `/v1/logs` appended. A URL with a path is used as given, for collectors behind a custom route.
+
 ## Authentication, timeout and TLS
 
 ```csharp
