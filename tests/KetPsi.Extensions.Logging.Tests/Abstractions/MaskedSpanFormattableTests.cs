@@ -124,9 +124,9 @@ namespace Abstractions
         // ---------- Index edge cases (shared with MaskedString) ----------
 
         [Theory]
-        [InlineData(0, 0, "12345")]          // empty range
+        [InlineData(0, 0, "*****")]          // empty range: fails closed
         [InlineData(0, 5, "*****")]          // full
-        [InlineData(10, 20, "12345")]        // completely out of range
+        [InlineData(10, 20, "*****")]        // completely out of range: fails closed
         public void FormatTo_IndexEdgeCases(int start, int end, string expected)
         {
             var m = new MaskedSpanFormattable<string>("12345", start, end);
