@@ -62,7 +62,19 @@ public readonly struct JsonLogValue<T>(T? value, JsonTypeInfo<T>? typeInfo = nul
         {
             state.Buffer.Clear();
             state.Writer.Reset(state.Buffer);
-            Serialize(state.Writer);
+            try
+            {
+                Serialize(state.Writer);
+            }
+            catch (Exception ex)
+            {
+                // A log call must never throw because of the value it logs (a type missing from the serializer
+                // context under NativeAOT, a reference cycle, a throwing getter). Discard any partial output and
+                // write a placeholder that is still valid JSON, so :json:indexed can parse it.
+                state.Buffer.Clear();
+                state.Writer.Reset(state.Buffer);
+                WritePlaceholder(state.Writer, ex);
+            }
             state.CachedOperationId = _operationId;
         }
         return state.Buffer.WrittenSpan;
@@ -86,6 +98,16 @@ public readonly struct JsonLogValue<T>(T? value, JsonTypeInfo<T>? typeInfo = nul
         else if (JsonReflection.IsEnabled) JsonSerializer.Serialize(writer, _value);
         else throw new InvalidOperationException(
             $"No JsonTypeInfo for '{type}'. Add it to a JsonSerializerContext with [JsonSerializable(typeof({type.Name}))] and register the context with UseSerializationContext.");
+    }
+
+    /// <summary>Writes <c>"&lt;json error: {type}: {message}&gt;"</c> as a JSON string in place of a value that failed.</summary>
+    private static void WritePlaceholder(Utf8JsonWriter writer, Exception error)
+    {
+        // Relaxed escaping: only what JSON requires, so the text stays readable (the default escapes < > ' as \uXXXX).
+        writer.WriteStringValue(JsonEncodedText.Encode(
+            $"<json error: {error.GetType().Name}: {error.Message}>",
+            System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping));
+        writer.Flush();
     }
 
     // ---------------------------------------------------------
@@ -122,7 +144,19 @@ public readonly struct JsonLogValue<T>(T? value, JsonTypeInfo<T>? typeInfo = nul
     {
         if (_value is null) return "null";
         var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer)) Serialize(writer);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            try
+            {
+                Serialize(writer);
+            }
+            catch (Exception ex)
+            {
+                buffer.Clear();
+                writer.Reset(buffer);
+                WritePlaceholder(writer, ex);
+            }
+        }
         return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 

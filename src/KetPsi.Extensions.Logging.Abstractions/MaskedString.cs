@@ -48,8 +48,19 @@ public readonly struct MaskedString(string value, Index start, Index end) : ISpa
     }
 
     public string ToString(string? format, IFormatProvider? formatProvider) => ToString();
-    public override string ToString() => "MaskedString fallback";
+    /// <summary>The masked text (allocates; sinks use <see cref="FormatTo"/>). Never the unmasked value.</summary>
+    public override string ToString()
+    {
+        var buffer = new ArrayBufferWriter<byte>(64);
+        FormatTo(buffer);
+        return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
 
+    /// <summary>
+    /// Replaces <c>[start..end)</c> of the first <paramref name="length"/> characters with <c>*</c>. Fails closed: when
+    /// the range hides nothing for this value (it is too short for the visible part, the range is empty or inverted,
+    /// or it lies outside the value), the whole value is masked rather than written in clear.
+    /// </summary>
     internal static void ApplyMask(Span<char> buffer, int length, Index start, Index end)
     {
         int actualStart = start.IsFromEnd ? length - start.Value : start.Value;
@@ -59,8 +70,8 @@ public readonly struct MaskedString(string value, Index start, Index end) : ISpa
         actualEnd = Math.Max(0, Math.Min(actualEnd, length));
 
         if (actualStart < actualEnd)
-        {
             buffer[actualStart..actualEnd].Fill('*');
-        }
+        else
+            buffer[..length].Fill('*');
     }
 }

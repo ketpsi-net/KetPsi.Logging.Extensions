@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Unicode;
@@ -32,6 +33,10 @@ public abstract class LogValueFormatter<T>
 /// <summary>
 /// Registration and formatting entry points for <see cref="LogValueFormatter{T}"/>.
 /// </summary>
+/// <remarks>
+/// Values are always formatted with <see cref="CultureInfo.InvariantCulture"/>, as Microsoft.Extensions.Logging does,
+/// so a log line does not change with the culture of the request that wrote it (<c>1234.5</c>, never <c>1234,5</c>).
+/// </remarks>
 public static class LogValueFormatter
 {
     // Upper bound for growing a destination buffer before giving up on span formatting.
@@ -104,7 +109,7 @@ public static class LogValueFormatter
             return formatter.TryFormatUtf8(in value, utf8Destination, out bytesWritten, format);
 
         if (!typeof(T).IsValueType && value is IUtf8SpanFormattable utf8)
-            return utf8.TryFormat(utf8Destination, out bytesWritten, format, null);
+            return utf8.TryFormat(utf8Destination, out bytesWritten, format, CultureInfo.InvariantCulture);
 
         return TryFormatUtf8ViaChars(null, in value, utf8Destination, out bytesWritten, format);
     }
@@ -156,8 +161,11 @@ public static class LogValueFormatter
                 break;
         }
 
-        WriteString(writer, boxed.ToString());
+        WriteString(writer, ToInvariantString(boxed, format));
     }
+
+    private static string? ToInvariantString(object value, string? format)
+        => value is IFormattable formattable ? formattable.ToString(format, CultureInfo.InvariantCulture) : value.ToString();
 
     private static bool TryFormatFallback<T>(in T value, Span<char> destination, out int charsWritten, string? format)
     {
@@ -171,9 +179,9 @@ public static class LogValueFormatter
 
         object boxed = value;
         if (boxed is ISpanFormattable span)
-            return span.TryFormat(destination, out charsWritten, format, null);
+            return span.TryFormat(destination, out charsWritten, format, CultureInfo.InvariantCulture);
 
-        return TryCopy(boxed.ToString(), destination, out charsWritten);
+        return TryCopy(ToInvariantString(boxed, format), destination, out charsWritten);
     }
 
     private static bool TryWriteUtf8<TValue>(TValue value, IBufferWriter<byte> writer, string? format) where TValue : IUtf8SpanFormattable
@@ -182,7 +190,7 @@ public static class LogValueFormatter
         while (true)
         {
             Span<byte> destination = writer.GetSpan(sizeHint);
-            if (value.TryFormat(destination, out int written, format, null))
+            if (value.TryFormat(destination, out int written, format, CultureInfo.InvariantCulture))
             {
                 writer.Advance(written);
                 return true;
@@ -195,7 +203,7 @@ public static class LogValueFormatter
     private static bool TryWriteSpan<TValue>(TValue value, IBufferWriter<byte> writer, string? format) where TValue : ISpanFormattable
     {
         Span<char> stackBuffer = stackalloc char[StackCharLimit];
-        if (value.TryFormat(stackBuffer, out int charsWritten, format, null))
+        if (value.TryFormat(stackBuffer, out int charsWritten, format, CultureInfo.InvariantCulture))
         {
             WriteChars(writer, stackBuffer[..charsWritten]);
             return true;
@@ -207,7 +215,7 @@ public static class LogValueFormatter
             char[] rented = ArrayPool<char>.Shared.Rent(size);
             try
             {
-                if (value.TryFormat(rented, out charsWritten, format, null))
+                if (value.TryFormat(rented, out charsWritten, format, CultureInfo.InvariantCulture))
                 {
                     WriteChars(writer, rented.AsSpan(0, charsWritten));
                     return true;
@@ -275,31 +283,31 @@ public static class LogValueFormatter
     {
         public override void FormatTo(in T value, IBufferWriter<byte> writer, string? format)
         {
-            if (!TryWriteUtf8(value, writer, format)) WriteString(writer, value.ToString());
+            if (!TryWriteUtf8(value, writer, format)) WriteString(writer, value.ToString(format, CultureInfo.InvariantCulture));
         }
 
         public override bool TryFormat(in T value, Span<char> destination, out int charsWritten, string? format)
-            => value.TryFormat(destination, out charsWritten, format, null);
+            => value.TryFormat(destination, out charsWritten, format, CultureInfo.InvariantCulture);
 
         public override bool TryFormatUtf8(in T value, Span<byte> utf8Destination, out int bytesWritten, string? format)
-            => value.TryFormat(utf8Destination, out bytesWritten, format, null);
+            => value.TryFormat(utf8Destination, out bytesWritten, format, CultureInfo.InvariantCulture);
     }
 
     private sealed class SpanFormattableFormatter<T> : LogValueFormatter<T> where T : struct, ISpanFormattable
     {
         public override void FormatTo(in T value, IBufferWriter<byte> writer, string? format)
         {
-            if (!TryWriteSpan(value, writer, format)) WriteString(writer, value.ToString());
+            if (!TryWriteSpan(value, writer, format)) WriteString(writer, value.ToString(format, CultureInfo.InvariantCulture));
         }
 
         public override bool TryFormat(in T value, Span<char> destination, out int charsWritten, string? format)
-            => value.TryFormat(destination, out charsWritten, format, null);
+            => value.TryFormat(destination, out charsWritten, format, CultureInfo.InvariantCulture);
     }
 
     private sealed class Utf8FormattableFormatter<T> : LogValueFormatter<T> where T : struct, IUtf8SpanFormattable
     {
         public override bool TryFormatUtf8(in T value, Span<byte> utf8Destination, out int bytesWritten, string? format)
-            => value.TryFormat(utf8Destination, out bytesWritten, format, null);
+            => value.TryFormat(utf8Destination, out bytesWritten, format, CultureInfo.InvariantCulture);
 
         public override void FormatTo(in T value, IBufferWriter<byte> writer, string? format)
         {
@@ -316,7 +324,7 @@ public static class LogValueFormatter
             Span<byte> utf8 = byteCapacity <= 512 ? stackalloc byte[512] : (rented = ArrayPool<byte>.Shared.Rent(byteCapacity));
             try
             {
-                if (!value.TryFormat(utf8, out int bytesWritten, format, null)) return false;
+                if (!value.TryFormat(utf8, out int bytesWritten, format, CultureInfo.InvariantCulture)) return false;
                 return Utf8.ToUtf16(utf8[..bytesWritten], destination, out _, out charsWritten) == OperationStatus.Done;
             }
             finally
@@ -332,7 +340,7 @@ public static class LogValueFormatter
             => value.FormatTo(writer);
 
         public override bool TryFormat(in T value, Span<char> destination, out int charsWritten, string? format)
-            => value.TryFormat(destination, out charsWritten, format, null);
+            => value.TryFormat(destination, out charsWritten, format, CultureInfo.InvariantCulture);
     }
 
     private sealed class NullableFormatter<T> : LogValueFormatter<T?> where T : struct

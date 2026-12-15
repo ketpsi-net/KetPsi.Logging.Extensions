@@ -375,7 +375,8 @@ namespace Microsoft.Extensions.Logging
         private static void CleanUp(ref byte[]? bytes, ref object?[]? references)
         {
             if (bytes != null) ArrayPool<byte>.Shared.Return(bytes);
-            if (references != null) ArrayPool<object?>.Shared.Return(references);
+            // Clear the references so the logged objects are not kept alive by the pool.
+            if (references != null) ArrayPool<object?>.Shared.Return(references, clearArray: true);
         }
     }
 }

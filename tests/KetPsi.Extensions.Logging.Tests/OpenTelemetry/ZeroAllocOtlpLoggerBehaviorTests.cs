@@ -125,8 +125,9 @@ public class ZeroAllocOtlpLoggerBehaviorTests
     public async Task SaturatedQueue_DropsRecordsBeforeEncoding()
     {
         var handler = new BlockingHandler();
-        var provider = new ZeroAllocOtlpLoggerProvider(
-            new HttpClient(handler) { BaseAddress = new Uri("http://localhost/v1/logs") }, queueCapacity: 1, [], includeFormattedMessage: true);
+        // One export worker: the test blocks it and then keeps the one-slot queue full.
+        var provider = new ZeroAllocOtlpLoggerProvider(new OtlpBatcher(
+            new HttpClient(handler) { BaseAddress = new Uri("http://localhost/v1/logs") }, queueCapacity: 1, [], maxConcurrentExports: 1));
         var logger = provider.CreateLogger("Saturation");
         var batcher = provider.Batcher;
         string padding = new('x', 4_000);

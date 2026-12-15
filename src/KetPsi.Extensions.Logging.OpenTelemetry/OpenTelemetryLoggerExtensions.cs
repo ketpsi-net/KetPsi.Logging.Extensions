@@ -48,13 +48,26 @@ namespace KetPsi.Extensions.Logging.OpenTelemetry
                     PooledConnectionLifetime = TimeSpan.FromMinutes(2),
                     EnableMultipleHttp2Connections = true
                 };
+                otlp.ConfigureHttpHandler?.Invoke(handler);
 
                 // disposeHandler: true ensures the SocketsHttpHandler is destroyed 
                 // when the ZeroAllocOtlpLoggerProvider is disposed on app shutdown.
                 var client = new HttpClient(handler, disposeHandler: true)
                 {
-                    BaseAddress = new Uri(string.IsNullOrEmpty(otlp.Endpoint) ? opt.Endpoint : otlp.Endpoint)
+                    BaseAddress = OtlpEndpoint.Resolve(string.IsNullOrEmpty(otlp.Endpoint) ? opt.Endpoint : otlp.Endpoint),
+                    Timeout = otlp.Timeout ?? opt.Timeout,
                 };
+
+                // Configuration and environment headers first; headers set in code replace them by name.
+                var headers = new Dictionary<string, string>(opt.Headers, StringComparer.OrdinalIgnoreCase);
+                foreach (var header in otlp.Headers)
+                    headers[header.Key] = header.Value;
+                foreach (var header in headers)
+                {
+                    if (!client.DefaultRequestHeaders.TryAddWithoutValidation(header.Key, header.Value))
+                        throw new InvalidOperationException(
+                            $"The OTLP exporter header '{header.Key}' cannot be set on a request (content headers such as Content-Type are set by the exporter).");
+                }
 
                 return new ZeroAllocOtlpLoggerProvider(client, opt.QueueCapacity, otlp.Resources,
                     otlp.IncludeFormattedMessage ?? opt.IncludeFormattedMessage);
