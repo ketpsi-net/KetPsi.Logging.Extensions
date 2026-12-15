@@ -40,4 +40,14 @@ internal sealed class KetPsiOtlpEventSource : EventSource
     {
         if (IsEnabled()) WriteEvent(3);
     }
+
+    /// <summary>
+    /// A record could not be encoded after its space in the batch was reserved (a value threw, or rendered
+    /// differently on the second pass). The record is left out; the rest of the batch is still sent.
+    /// </summary>
+    [Event(4, Level = EventLevel.Error, Message = "An OTLP log record from '{0}' was discarded: {1}")]
+    public void RecordDiscarded(string category, string reason)
+    {
+        if (IsEnabled()) WriteEvent(4, category, reason);
+    }
 }

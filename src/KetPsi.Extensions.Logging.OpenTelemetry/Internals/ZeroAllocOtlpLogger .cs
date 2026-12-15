@@ -146,6 +146,7 @@ internal sealed class ZeroAllocOtlpLogger : ILogger
         }
 
         PooledByteBufferWriter? bodyWriter = null;
+        PooledByteBufferWriter? scopeAttributes = null;
         int[]? valueRanges = null;
         // Values not taken from the body are formatted to UTF-8 once (size pass) and replayed by the encoder.
         PooledByteBufferWriter valueArena = PooledByteBufferWriter.Rent(ref t_valueArena);
@@ -184,13 +185,19 @@ internal sealed class ZeroAllocOtlpLogger : ILogger
                 enrichmentSize += OtlpAttributeFormatter.CalculateInt64Size("event.id"u8, eventId.Id, 6);
             if (!string.IsNullOrEmpty(eventId.Name))
                 enrichmentSize += OtlpAttributeFormatter.CalculateStringSize("event.name".AsSpan(), eventId.Name.AsSpan(), 6);
+            // Read once: Message is virtual and may compute a different string on each call.
+            string? exceptionType = null, exceptionMessage = null;
             if (exception is not null)
             {
-                enrichmentSize += OtlpAttributeFormatter.CalculateStringSize("exception.type".AsSpan(), (exception.GetType().FullName ?? exception.GetType().Name).AsSpan(), 6);
-                enrichmentSize += OtlpAttributeFormatter.CalculateStringSize("exception.message".AsSpan(), (exception.Message ?? string.Empty).AsSpan(), 6);
+                exceptionType = exception.GetType().FullName ?? exception.GetType().Name;
+                exceptionMessage = exception.Message ?? string.Empty;
+                enrichmentSize += OtlpAttributeFormatter.CalculateStringSize("exception.type".AsSpan(), exceptionType.AsSpan(), 6);
+                enrichmentSize += OtlpAttributeFormatter.CalculateStringSize("exception.message".AsSpan(), exceptionMessage.AsSpan(), 6);
             }
 
-            int scopeSize = CalculateScopeAttributesSize();
+            // Scope attributes are encoded once, here, and copied into the record below.
+            scopeAttributes = EncodeScopeAttributes();
+            int scopeSize = scopeAttributes?.WrittenCount ?? 0;
             int attributesSize = sizeCalculator.TotalSize + enrichmentSize + scopeSize;
 
             string? eventName = eventId.Name;
@@ -208,6 +215,8 @@ internal sealed class ZeroAllocOtlpLogger : ILogger
 
             Span<byte> reservedSpan = Batcher.Reserve(recordSize, _scopeBytes, out BufferState bufferState);
 
+            int end = -1;
+            Exception? writeFailure = null;
             try
             {
                 var writer = new ZeroAllocProtobufWriter(reservedSpan);
@@ -229,8 +238,8 @@ internal sealed class ZeroAllocOtlpLogger : ILogger
                     OtlpAttributeFormatter.WriteString(ref writer, "event.name".AsSpan(), eventId.Name.AsSpan(), 6);
                 if (exception is not null)
                 {
-                    OtlpAttributeFormatter.WriteString(ref writer, "exception.type".AsSpan(), (exception.GetType().FullName ?? exception.GetType().Name).AsSpan(), 6);
-                    OtlpAttributeFormatter.WriteString(ref writer, "exception.message".AsSpan(), (exception.Message ?? string.Empty).AsSpan(), 6);
+                    OtlpAttributeFormatter.WriteString(ref writer, "exception.type".AsSpan(), exceptionType.AsSpan(), 6);
+                    OtlpAttributeFormatter.WriteString(ref writer, "exception.message".AsSpan(), exceptionMessage.AsSpan(), 6);
                 }
 
                 // Structured parameters (field 6) written directly after enrichment
@@ -241,26 +250,32 @@ internal sealed class ZeroAllocOtlpLogger : ILogger
                     {
                         var encoder = new OtlpParameterEncoder(ptr, attrOffset, reservedSpan.Length, valueArena, bodyValues);
                         structuredState.WriteParameters(ref encoder);
+                        attrOffset = encoder.Offset;
                     }
-                    attrOffset += sizeCalculator.TotalSize;
                 }
 
-                // Active scopes (StartScope / BeginScope) — last so we need not advance writer
+                // Active scopes (StartScope / BeginScope), encoded by the size pass.
                 if (scopeSize > 0)
                 {
-                    fixed (byte* ptr = reservedSpan)
-                    {
-                        WriteScopeAttributes(ptr, attrOffset, reservedSpan.Length);
-                    }
+                    scopeAttributes!.WrittenSpan.CopyTo(reservedSpan.Slice(attrOffset));
+                    attrOffset += scopeSize;
                 }
+
+                end = attrOffset;
             }
-            finally
+            catch (Exception ex)
             {
-                Batcher.Commit(bufferState);
+                // Never let a failed write escape into the application; the slot is neutralized below.
+                writeFailure = ex;
             }
+
+            if (end != reservedSpan.Length)
+                DiscardRecord(reservedSpan, internalSize, writeFailure);
+            Batcher.Commit(bufferState);
         }
         finally
         {
+            if (scopeAttributes != null) PooledByteBufferWriter.Return(ref t_scopeAttributes, scopeAttributes);
             if (bodyWriter != null) PooledByteBufferWriter.Return(ref t_bodyWriter, bodyWriter);
             if (valueRanges != null) t_valueRanges = valueRanges;
             PooledByteBufferWriter.Return(ref t_valueArena, valueArena);
@@ -281,99 +296,89 @@ internal sealed class ZeroAllocOtlpLogger : ILogger
         string? originalFormat = null;
         var stateParams = state as System.Collections.Generic.IReadOnlyList<System.Collections.Generic.KeyValuePair<string, object?>>;
 
-        int fallbackAttributesSize = 0;
-
-        if (stateParams != null)
-        {
-            for (int i = 0; i < stateParams.Count; i++)
-            {
-                var kvp = stateParams[i];
-                if (kvp.Key == "{OriginalFormat}")
-                {
-                    originalFormat = kvp.Value?.ToString();
-                    continue;
-                }
-
-                string strVal = kvp.Value?.ToString() ?? string.Empty;
-                int keyBytes = System.Text.Encoding.UTF8.GetByteCount(kvp.Key);
-                int valueBytes = System.Text.Encoding.UTF8.GetByteCount(strVal);
-
-                // 1. Size of the string value
-                int stringValueFieldSize = 1 + ProtobufMath.GetVarIntSize((ulong)valueBytes) + valueBytes;
-
-                // 2. Size of the AnyValue wrapper (THIS WAS MISSING THE 1+VarInt OVERHEAD BEFORE)
-                int anyValuePayloadSize = stringValueFieldSize;
-                int anyValueFieldSize = 1 + ProtobufMath.GetVarIntSize((ulong)anyValuePayloadSize) + anyValuePayloadSize;
-
-                // 3. Size of the Key field
-                int keyFieldSize = 1 + ProtobufMath.GetVarIntSize((ulong)keyBytes) + keyBytes;
-
-                // 4. Total Size of the KeyValue Payload
-                int kvpPayloadSize = keyFieldSize + anyValueFieldSize;
-
-                // 5. Add to total attributes size (Tag 6 + VarInt Length + Payload)
-                fallbackAttributesSize += 1 + ProtobufMath.GetVarIntSize((ulong)kvpPayloadSize) + kvpPayloadSize;
-            }
-        }
-
-        // Enrichment attributes
-        fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("logger".AsSpan(), _categoryName.AsSpan(), 6);
-        if (eventId.Id != 0)
-            fallbackAttributesSize += OtlpAttributeFormatter.CalculateInt64Size("event.id".AsSpan(), eventId.Id, 6);
-        if (!string.IsNullOrEmpty(eventId.Name))
-            fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("event.name".AsSpan(), eventId.Name.AsSpan(), 6);
-        if (exception is not null)
-        {
-            fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("exception.type".AsSpan(), (exception.GetType().FullName ?? exception.GetType().Name).AsSpan(), 6);
-            fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("exception.message".AsSpan(), (exception.Message ?? string.Empty).AsSpan(), 6);
-        }
-
-        int scopeSize = CalculateScopeAttributesSize();
-        fallbackAttributesSize += scopeSize;
-
-        // Prefer the rendered message for body; keep template available via attributes / originalFormat.
-        string bodyString = formatter(state, exception);
-        if (string.IsNullOrEmpty(bodyString))
-            bodyString = originalFormat ?? string.Empty;
-        if (string.IsNullOrEmpty(bodyString) && exception is null) return;
-
-        // If we have a template distinct from the rendered body, ensure it is exported as {OriginalFormat}.
-        if (!string.IsNullOrEmpty(originalFormat) && !string.Equals(originalFormat, bodyString, StringComparison.Ordinal))
-        {
-            fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("{OriginalFormat}".AsSpan(), originalFormat.AsSpan(), 6);
-        }
-
-        long timeUnixNano = (DateTime.UtcNow.Ticks - DateTime.UnixEpoch.Ticks) * 100L;
-        int severityNumber = MapLogLevelToOtlpSeverity(logLevel);
-        string severityText = MapLogLevelToSeverityText(logLevel);
-
+        // Every value is converted to a string once: the size and write passes must see identical text, and a
+        // value's ToString may return something different (or log) on a second call.
+        int parameterCount = 0;
+        System.Collections.Generic.KeyValuePair<string, string>[]? parameters = null;
+        PooledByteBufferWriter? scopeAttributes = null;
         byte[]? pooledIds = null;
-        Span<byte> traceId = default; Span<byte> spanId = default;
-
-        if (System.Diagnostics.Activity.Current is not null)
-        {
-            pooledIds = System.Buffers.ArrayPool<byte>.Shared.Rent(24);
-            traceId = pooledIds.AsSpan(0, 16);
-            spanId = pooledIds.AsSpan(16, 8);
-            System.Diagnostics.Activity.Current.TraceId.CopyTo(traceId);
-            System.Diagnostics.Activity.Current.SpanId.CopyTo(spanId);
-        }
-
         try
         {
+            int fallbackAttributesSize = 0;
+
+            if (stateParams != null && stateParams.Count > 0)
+            {
+                parameters = ArrayPool<System.Collections.Generic.KeyValuePair<string, string>>.Shared.Rent(stateParams.Count);
+                for (int i = 0; i < stateParams.Count; i++)
+                {
+                    var kvp = stateParams[i];
+                    if (kvp.Key == "{OriginalFormat}")
+                    {
+                        originalFormat = kvp.Value?.ToString();
+                        continue;
+                    }
+
+                    string value = kvp.Value?.ToString() ?? string.Empty;
+                    parameters[parameterCount++] = new(kvp.Key, value);
+                    fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize(kvp.Key.AsSpan(), value.AsSpan(), 6);
+                }
+            }
+
+            // Enrichment attributes
+            fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("logger".AsSpan(), _categoryName.AsSpan(), 6);
+            if (eventId.Id != 0)
+                fallbackAttributesSize += OtlpAttributeFormatter.CalculateInt64Size("event.id".AsSpan(), eventId.Id, 6);
+            if (!string.IsNullOrEmpty(eventId.Name))
+                fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("event.name".AsSpan(), eventId.Name.AsSpan(), 6);
+            string? exceptionType = null, exceptionMessage = null;
+            if (exception is not null)
+            {
+                exceptionType = exception.GetType().FullName ?? exception.GetType().Name;
+                exceptionMessage = exception.Message ?? string.Empty;
+                fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("exception.type".AsSpan(), exceptionType.AsSpan(), 6);
+                fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("exception.message".AsSpan(), exceptionMessage.AsSpan(), 6);
+            }
+
+            scopeAttributes = EncodeScopeAttributes();
+            int scopeSize = scopeAttributes?.WrittenCount ?? 0;
+            fallbackAttributesSize += scopeSize;
+
+            // Prefer the rendered message for body; keep template available via attributes / originalFormat.
+            string bodyString = formatter(state, exception);
+            if (string.IsNullOrEmpty(bodyString))
+                bodyString = originalFormat ?? string.Empty;
+            if (string.IsNullOrEmpty(bodyString) && exception is null) return;
+
+            // If we have a template distinct from the rendered body, ensure it is exported as {OriginalFormat}.
+            bool writeOriginalFormat = !string.IsNullOrEmpty(originalFormat) && !string.Equals(originalFormat, bodyString, StringComparison.Ordinal);
+            if (writeOriginalFormat)
+                fallbackAttributesSize += OtlpAttributeFormatter.CalculateStringSize("{OriginalFormat}".AsSpan(), originalFormat.AsSpan(), 6);
+
+            long timeUnixNano = (DateTime.UtcNow.Ticks - DateTime.UnixEpoch.Ticks) * 100L;
+            int severityNumber = MapLogLevelToOtlpSeverity(logLevel);
+            string severityText = MapLogLevelToSeverityText(logLevel);
+
+            Span<byte> traceId = default; Span<byte> spanId = default;
+            if (Activity.Current is { } activity)
+            {
+                pooledIds = ArrayPool<byte>.Shared.Rent(24);
+                traceId = pooledIds.AsSpan(0, 16);
+                spanId = pooledIds.AsSpan(16, 8);
+                activity.TraceId.CopyTo(traceId);
+                activity.SpanId.CopyTo(spanId);
+            }
+
             ReadOnlySpan<char> body = bodyString.AsSpan();
 
             string? eventName = eventId.Name;
             int internalSize = OtlpLogRecordFormatter.CalculateLogRecordSize(
                 timeUnixNano, severityNumber, severityText, body, fallbackAttributesSize, traceId, spanId, eventName);
 
-            int lengthBytes = 1;
-            ulong uSize = (ulong)internalSize;
-            while (uSize >= 128) { lengthBytes++; uSize >>= 7; }
-
-            int recordSize = 1 + lengthBytes + internalSize;
+            int recordSize = 1 + ProtobufMath.GetVarIntSize((ulong)internalSize) + internalSize;
             Span<byte> reservedSpan = Batcher.Reserve(recordSize, _scopeBytes, out BufferState bufferState);
 
+            int end = -1;
+            Exception? writeFailure = null;
             try
             {
                 var writer = new ZeroAllocProtobufWriter(reservedSpan);
@@ -383,43 +388,13 @@ internal sealed class ZeroAllocOtlpLogger : ILogger
                 OtlpLogRecordFormatter.WriteLogRecord(
                     ref writer, timeUnixNano, severityNumber, severityText, body, traceId, spanId, eventName);
 
-                // Write state attributes
-                if (stateParams != null)
-                {
-                    for (int i = 0; i < stateParams.Count; i++)
-                    {
-                        var kvp = stateParams[i];
-                        if (kvp.Key == "{OriginalFormat}") continue;
-
-                        string strVal = kvp.Value?.ToString() ?? string.Empty;
-                        int keyBytes = System.Text.Encoding.UTF8.GetByteCount(kvp.Key);
-                        int valueBytes = System.Text.Encoding.UTF8.GetByteCount(strVal);
-
-                        int stringValueFieldSize = 1 + ProtobufMath.GetVarIntSize((ulong)valueBytes) + valueBytes;
-                        int anyValuePayloadSize = stringValueFieldSize;
-                        int anyValueFieldSize = 1 + ProtobufMath.GetVarIntSize((ulong)anyValuePayloadSize) + anyValuePayloadSize;
-                        int keyFieldSize = 1 + ProtobufMath.GetVarIntSize((ulong)keyBytes) + keyBytes;
-                        int kvpPayloadSize = keyFieldSize + anyValueFieldSize;
-
-                        // Field 6: attributes (repeated KeyValue)
-                        writer.WriteTag(6, 2);
-                        writer.WriteVarInt((ulong)kvpPayloadSize);
-
-                        // Field 1 inside KeyValue: key
-                        writer.WriteString(1, kvp.Key.AsSpan());
-
-                        // Field 2 inside KeyValue: value (AnyValue)
-                        writer.WriteTag(2, 2);
-                        writer.WriteVarInt((ulong)anyValuePayloadSize);
-
-                        // Field 1 inside AnyValue: stringValue
-                        writer.WriteString(1, strVal.AsSpan());
-                    }
-                }
+                // State attributes
+                for (int i = 0; i < parameterCount; i++)
+                    OtlpAttributeFormatter.WriteString(ref writer, parameters![i].Key.AsSpan(), parameters[i].Value.AsSpan(), 6);
 
                 // Enrichment attributes
                 OtlpAttributeFormatter.WriteString(ref writer, "logger".AsSpan(), _categoryName.AsSpan(), 6);
-                if (!string.IsNullOrEmpty(originalFormat) && !string.Equals(originalFormat, bodyString, StringComparison.Ordinal))
+                if (writeOriginalFormat)
                     OtlpAttributeFormatter.WriteString(ref writer, "{OriginalFormat}".AsSpan(), originalFormat.AsSpan(), 6);
                 if (eventId.Id != 0)
                     OtlpAttributeFormatter.WriteInt64(ref writer, "event.id".AsSpan(), eventId.Id, 6);
@@ -427,154 +402,146 @@ internal sealed class ZeroAllocOtlpLogger : ILogger
                     OtlpAttributeFormatter.WriteString(ref writer, "event.name".AsSpan(), eventId.Name.AsSpan(), 6);
                 if (exception is not null)
                 {
-                    OtlpAttributeFormatter.WriteString(ref writer, "exception.type".AsSpan(), (exception.GetType().FullName ?? exception.GetType().Name).AsSpan(), 6);
-                    OtlpAttributeFormatter.WriteString(ref writer, "exception.message".AsSpan(), (exception.Message ?? string.Empty).AsSpan(), 6);
+                    OtlpAttributeFormatter.WriteString(ref writer, "exception.type".AsSpan(), exceptionType.AsSpan(), 6);
+                    OtlpAttributeFormatter.WriteString(ref writer, "exception.message".AsSpan(), exceptionMessage.AsSpan(), 6);
                 }
 
-                // Active scopes (StartScope / BeginScope)
+                end = writer.BytesWritten;
+
+                // Active scopes (StartScope / BeginScope), encoded by the size pass.
                 if (scopeSize > 0)
                 {
-                    fixed (byte* ptr = reservedSpan)
-                    {
-                        WriteScopeAttributes(ptr, writer.BytesWritten, reservedSpan.Length);
-                    }
+                    scopeAttributes!.WrittenSpan.CopyTo(reservedSpan.Slice(end));
+                    end += scopeSize;
                 }
             }
-            finally
+            catch (Exception ex)
             {
-                Batcher.Commit(bufferState);
+                // Never let a failed write escape into the application; the slot is neutralized below.
+                writeFailure = ex;
+                end = -1;
             }
+
+            if (end != reservedSpan.Length)
+                DiscardRecord(reservedSpan, internalSize, writeFailure);
+            Batcher.Commit(bufferState);
         }
         finally
         {
-            if (pooledIds != null) System.Buffers.ArrayPool<byte>.Shared.Return(pooledIds);
+            if (pooledIds != null) ArrayPool<byte>.Shared.Return(pooledIds);
+            if (parameters != null) ArrayPool<System.Collections.Generic.KeyValuePair<string, string>>.Shared.Return(parameters, clearArray: true);
+            if (scopeAttributes != null) PooledByteBufferWriter.Return(ref t_scopeAttributes, scopeAttributes);
         }
     }
 
+    /// <summary>
+    /// ScopeLogs field number that a discarded record is rewritten as. ScopeLogs defines fields 1-3, and protobuf
+    /// parsers (the collector included) skip unknown fields. Like log_records (field 2), its tag is one byte, so
+    /// tag + length + payload fill the reserved slot exactly.
+    /// </summary>
+    internal const int DiscardedRecordFieldNumber = 15;
 
     /// <summary>
-    /// Accumulates the protobuf size of all active scope attributes (field 6 KeyValues).
+    /// Neutralizes a reserved slot whose write failed or did not match the size pass: the slot is committed (other
+    /// writers may already have reserved space after it) but holds an unknown, zero-filled field instead of a
+    /// partially written record, so the rest of the batch stays valid.
     /// </summary>
-    private int CalculateScopeAttributesSize()
+    private void DiscardRecord(Span<byte> slot, int internalSize, Exception? failure)
     {
-        var scopeProvider = _provider.ScopeProvider;
-        if (scopeProvider is null) return 0;
+        var writer = new ZeroAllocProtobufWriter(slot);
+        writer.WriteTag(DiscardedRecordFieldNumber, 2);
+        writer.WriteVarInt((ulong)internalSize);
+        slot.Slice(writer.BytesWritten).Clear();
 
-        var holder = t_sizeHolder ??= new SizeHolder();
-        holder.Total = 0;
-        scopeProvider.ForEachScope(static (scope, h) =>
-        {
-            h.Total += MeasureScope(scope);
-        }, holder);
-        return holder.Total;
+        Batcher.RecordDiscarded();
+        KetPsiOtlpEventSource.Log.RecordDiscarded(
+            _categoryName,
+            failure is null ? "The encoded record did not match its computed size." : $"{failure.GetType().FullName}: {failure.Message}");
     }
 
-    private static int MeasureScope(object? scope)
+    /// <summary>
+    /// Encodes every active scope (StartScope / BeginScope) as OTLP attributes, once per record. Returns
+    /// <see langword="null"/> when no scope provider is set; the caller returns the writer to <see cref="t_scopeAttributes"/>.
+    /// </summary>
+    private PooledByteBufferWriter? EncodeScopeAttributes()
     {
-        if (scope is null) return 0;
+        var scopeProvider = _provider.ScopeProvider;
+        if (scopeProvider is null) return null;
+
+        // Take-ownership: a scope value whose ToString logs on this thread gets its own writers.
+        var target = PooledByteBufferWriter.Rent(ref t_scopeAttributes);
+        var arena = PooledByteBufferWriter.Rent(ref t_scopeArena);
+        try
+        {
+            scopeProvider.ForEachScope(static (scope, s) => AppendScope(scope, s.Target, s.Arena), new ScopeWriters(target, arena));
+            return target;
+        }
+        catch
+        {
+            PooledByteBufferWriter.Return(ref t_scopeAttributes, target);
+            throw;
+        }
+        finally
+        {
+            PooledByteBufferWriter.Return(ref t_scopeArena, arena);
+        }
+    }
+
+    private static unsafe void AppendScope(object? scope, PooledByteBufferWriter target, PooledByteBufferWriter arena)
+    {
+        if (scope is null) return;
 
         if (scope is IStructuredLogState structured)
         {
-            var calc = new OtlpParameterSizeCalculator();
+            // Values are formatted once into the arena by the size pass and replayed by the encoder.
+            arena.Reset();
+            var calc = new OtlpParameterSizeCalculator { Arena = arena };
             structured.WriteParameters(ref calc);
-            return calc.TotalSize;
+            if (calc.TotalSize == 0) return;
+
+            Span<byte> span = target.GetSpan(calc.TotalSize);
+            fixed (byte* ptr = span)
+            {
+                var encoder = new OtlpParameterEncoder(ptr, 0, calc.TotalSize, arena);
+                structured.WriteParameters(ref encoder);
+                target.Advance(encoder.Offset);
+            }
+            return;
         }
 
         if (scope is System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, object?>> kvs)
         {
-            int size = 0;
             foreach (var kvp in kvs)
             {
                 if (kvp.Key == "{OriginalFormat}") continue;
-                string strVal = kvp.Value?.ToString() ?? string.Empty;
-                size += OtlpAttributeFormatter.CalculateStringSize(kvp.Key.AsSpan(), strVal.AsSpan(), 6);
+                AppendStringAttribute(target, kvp.Key, kvp.Value?.ToString() ?? string.Empty);
             }
-            return size;
+            return;
         }
 
-        if (scope is string s)
-            return OtlpAttributeFormatter.CalculateStringSize("scope".AsSpan(), s.AsSpan(), 6);
-
-        string fallback = scope.ToString() ?? string.Empty;
-        if (fallback.Length == 0) return 0;
-        return OtlpAttributeFormatter.CalculateStringSize("scope".AsSpan(), fallback.AsSpan(), 6);
+        string text = scope as string ?? scope.ToString() ?? string.Empty;
+        if (text.Length > 0 || scope is string)
+            AppendStringAttribute(target, "scope", text);
     }
 
-    /// <summary>
-    /// Writes all active scope attributes into the buffer starting at <paramref name="offset"/>.
-    /// Returns the number of bytes written. Intended to be the last attribute write so the
-    /// outer ZeroAllocProtobufWriter does not need its BytesWritten advanced.
-    /// </summary>
-    private unsafe int WriteScopeAttributes(byte* bufferBase, int offset, int bufferLength)
+    private static void AppendStringAttribute(PooledByteBufferWriter target, string key, string value)
     {
-        var scopeProvider = _provider.ScopeProvider;
-        if (scopeProvider is null) return 0;
-
-        var ctx = t_scopeWriteContext ??= new ScopeWriteContext();
-        ctx.BufferBase = bufferBase;
-        ctx.BufferLength = bufferLength;
-        ctx.Offset = offset;
-        int start = offset;
-
-        scopeProvider.ForEachScope(static (scope, c) =>
-        {
-            if (scope is null) return;
-
-            if (scope is IStructuredLogState structured)
-            {
-                var encoder = new OtlpParameterEncoder(c.BufferBase, c.Offset, c.BufferLength);
-                structured.WriteParameters(ref encoder);
-                var calc = new OtlpParameterSizeCalculator();
-                structured.WriteParameters(ref calc);
-                c.Offset += calc.TotalSize;
-                return;
-            }
-
-            Span<byte> span = new Span<byte>(c.BufferBase + c.Offset, c.BufferLength - c.Offset);
-            var w = new ZeroAllocProtobufWriter(span);
-
-            if (scope is System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, object?>> kvs)
-            {
-                foreach (var kvp in kvs)
-                {
-                    if (kvp.Key == "{OriginalFormat}") continue;
-                    string strVal = kvp.Value?.ToString() ?? string.Empty;
-                    OtlpAttributeFormatter.WriteString(ref w, kvp.Key.AsSpan(), strVal.AsSpan(), 6);
-                }
-            }
-            else if (scope is string s)
-            {
-                OtlpAttributeFormatter.WriteString(ref w, "scope".AsSpan(), s.AsSpan(), 6);
-            }
-            else
-            {
-                string fallback = scope.ToString() ?? string.Empty;
-                if (fallback.Length > 0)
-                    OtlpAttributeFormatter.WriteString(ref w, "scope".AsSpan(), fallback.AsSpan(), 6);
-            }
-
-            c.Offset += w.BytesWritten;
-        }, ctx);
-
-        return ctx.Offset - start;
+        int size = OtlpAttributeFormatter.CalculateStringSize(key.AsSpan(), value.AsSpan(), 6);
+        var writer = new ZeroAllocProtobufWriter(target.GetSpan(size));
+        OtlpAttributeFormatter.WriteString(ref writer, key.AsSpan(), value.AsSpan(), 6);
+        target.Advance(writer.BytesWritten);
     }
 
-    // Reused per thread: ForEachScope callbacks are synchronous, so one instance per thread suffices.
+    // Per-thread scope buffers with take-ownership semantics (see PooledByteBufferWriter.Rent).
     [ThreadStatic]
-    private static SizeHolder? t_sizeHolder;
+    private static PooledByteBufferWriter? t_scopeAttributes;
     [ThreadStatic]
-    private static ScopeWriteContext? t_scopeWriteContext;
+    private static PooledByteBufferWriter? t_scopeArena;
 
-    private sealed class SizeHolder
+    private readonly struct ScopeWriters(PooledByteBufferWriter target, PooledByteBufferWriter arena)
     {
-        public int Total;
-    }
-
-    private sealed class ScopeWriteContext
-    {
-        public unsafe byte* BufferBase;
-        public int BufferLength;
-        public int Offset;
+        public PooledByteBufferWriter Target { get; } = target;
+        public PooledByteBufferWriter Arena { get; } = arena;
     }
 
     internal static int MapLogLevelToOtlpSeverity(LogLevel logLevel) => logLevel switch

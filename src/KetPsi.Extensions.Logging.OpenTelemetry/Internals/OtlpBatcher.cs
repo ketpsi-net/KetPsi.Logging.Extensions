@@ -32,6 +32,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     private long _failedBatches;
     private long _droppedBatches;
     private long _droppedRecords;
+    private long _discardedRecords;
 
     // Batches waiting in the export queue (tracked here: BoundedChannel.Reader.Count takes a lock).
     private readonly int _queueCapacity;
@@ -73,6 +74,11 @@ internal sealed class OtlpBatcher : IAsyncDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void RecordDropped() => Interlocked.Increment(ref _droppedRecords);
+
+    /// <summary>Records whose encoding failed after their space was reserved, so their slot was neutralized (diagnostics).</summary>
+    internal long DiscardedRecords => Interlocked.Read(ref _discardedRecords);
+
+    public void RecordDiscarded() => Interlocked.Increment(ref _discardedRecords);
 
     public OtlpBatcher(HttpClient httpClient, int queueCapacity, byte[] resource)
     {

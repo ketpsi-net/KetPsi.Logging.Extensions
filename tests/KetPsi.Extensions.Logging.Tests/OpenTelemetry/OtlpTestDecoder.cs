@@ -4,6 +4,8 @@ using System.Globalization;
 using System.Linq;
 using System.Text;
 
+using KetPsi.Extensions.Logging.OpenTelemetry.Internals;
+
 namespace OpenTelemetry;
 
 /// <summary>
@@ -20,7 +22,8 @@ internal static class OtlpTestDecoder
 
     internal sealed record ResourceLogs(Dictionary<string, string> ResourceAttributes, List<ScopeLogs> ScopeLogs);
 
-    internal sealed record ScopeLogs(string ScopeName, string? ScopeVersion, List<LogRecord> Records);
+    /// <param name="DiscardedRecords">Placeholders left by records whose encoding failed (ScopeLogs field 15, all zeros).</param>
+    internal sealed record ScopeLogs(string ScopeName, string? ScopeVersion, List<LogRecord> Records, int DiscardedRecords = 0);
 
     internal sealed record LogRecord(
         ulong TimeUnixNano,
@@ -81,6 +84,7 @@ internal static class OtlpTestDecoder
         string name = "";
         string? version = null;
         var records = new List<LogRecord>();
+        int discarded = 0;
         foreach (var f in Fields(bytes))
         {
             switch (f.Number)
@@ -97,11 +101,16 @@ internal static class OtlpTestDecoder
                     break;
                 case 3:
                     break; // schema_url
+                case ZeroAllocOtlpLogger.DiscardedRecordFieldNumber:
+                    if (f.WireType != 2 || f.Bytes.Any(b => b != 0))
+                        throw new InvalidOperationException("A discarded-record placeholder must be a zero-filled length-delimited field");
+                    discarded++;
+                    break;
                 default:
                     throw new InvalidOperationException($"Unexpected ScopeLogs field {f.Number}");
             }
         }
-        return new ScopeLogs(name, version, records);
+        return new ScopeLogs(name, version, records, discarded);
     }
 
     private static LogRecord DecodeLogRecord(byte[] bytes)
