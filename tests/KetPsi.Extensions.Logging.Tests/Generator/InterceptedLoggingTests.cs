@@ -291,6 +291,42 @@ public class InterceptedLoggingTests
         public string ToString(string? format, IFormatProvider? formatProvider) => "W" + A;
         public override string ToString() => "W" + A;
     }
+
+    [Fact]
+    public void NullConditionalCalls_AreIntercepted()
+    {
+        var recorder = new RecordingLogger();
+        RecordingLogger? logger = recorder;
+        int id = 7;
+
+        logger?.LogError($"failed {id:@Id}");
+        Assert.Equal(1, recorder.Calls);
+        Assert.Equal("failed 7", recorder.MessageText);
+        Assert.Equal(LogLevel.Error, recorder.Level);
+
+        var ex = new InvalidOperationException("boom");
+        logger?.LogWarning(new EventId(5, "evt"), ex, $"warn {id:@Id}");
+        Assert.Equal(2, recorder.Calls);
+        Assert.Equal("warn 7", recorder.MessageText);
+        Assert.Same(ex, recorder.Exception);
+        Assert.Equal(5, recorder.EventId.Id);
+
+        using (logger?.StartScope($"scope {id:@Id}"))
+        {
+            Assert.Equal("scope 7", recorder.ScopeText);
+        }
+    }
+
+    [Fact]
+    public void NullConditionalCalls_OnANullLogger_DoNothing()
+    {
+        RecordingLogger? logger = null;
+        int evaluated = 0;
+
+        logger?.LogInformation($"never {++evaluated:@N}");
+
+        Assert.Equal(0, evaluated);
+    }
 }
 
 /// <summary>A KetPsi-aware logger that renders generated states through the dispatcher.</summary>
