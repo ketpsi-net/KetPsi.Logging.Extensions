@@ -3,9 +3,16 @@ name: Tests
 on:
   pull_request:
     branches:
-      - develop
+      - dev
       - main
+      - release
       - release/**
+  # Also test what lands on the long-lived branches (merges, direct pushes).
+  push:
+    branches:
+      - dev
+      - main
+      - release
 
 # Jobs get only the permissions they declare.
 permissions:
@@ -15,7 +22,8 @@ jobs:
   flow:
     uses: ketpsi-net/Workflows/.github/workflows/branch-flow.yml@036ab0d0fe26be1f3cbb72139e39db92e6faa2c4 # v2
     with:
-      development-branch: develop
+      development-branch: dev
+      release-branch-pattern: release*
 
   tests:
     needs: flow
@@ -31,3 +39,15 @@ jobs:
       runs-on: ubuntu-latest
       test-projects: tests/KetPsi.Extensions.Logging.Tests/KetPsi.Extensions.Logging.Tests.csproj
       coverage-minimum: 45
+
+  # Builds everything, including the example and the benchmarks, which the test project does not reference.
+  build:
+    needs: flow
+    if: needs.flow.outputs.should-run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.x
+      - run: dotnet build KetPsi.Logging.Extensions.slnx -c Release

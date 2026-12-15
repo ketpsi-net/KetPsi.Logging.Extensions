@@ -13,8 +13,21 @@ permissions:
 # Shared workflows and actions are pinned to the commit of their v2 tag, so a moved tag cannot change what runs
 # with publishing rights. Update the SHA deliberately when adopting a new v2 commit.
 jobs:
+  # A release publishes only code whose tests pass at the tagged commit.
+  tests:
+    uses: ketpsi-net/Workflows/.github/workflows/dotnet-tests.yml@036ab0d0fe26be1f3cbb72139e39db92e6faa2c4 # v2
+    permissions:   # what the shared workflow declares; a call may not grant less
+      contents: read
+      checks: write
+      pull-requests: write
+    with:
+      runs-on: ubuntu-latest
+      test-projects: tests/KetPsi.Extensions.Logging.Tests/KetPsi.Extensions.Logging.Tests.csproj
+      coverage-minimum: 45
+
   # Verifies the tag and packs the packages in order (each restores the earlier ones from a local feed).
   pack:
+    needs: tests
     uses: ketpsi-net/Workflows/.github/workflows/nuget-pack.yml@036ab0d0fe26be1f3cbb72139e39db92e6faa2c4 # v2
     with:
       # One project per line, in dependency order; after "|" the projects to build first.
