@@ -1,0 +1,39 @@
+# Dedicated collector for the KetPsi vs OpenTelemetry SDK benchmark. Logs are batched like the main
+# collector (1 s / 1024) and then discarded; nothing leaves the container.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+    timeout: 1s
+    send_batch_size: 1024
+
+exporters:
+  nop:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+
+service:
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: normal
+      readers:
+        - periodic:
+            interval: 1000
+            exporter:
+              otlp:
+                protocol: http/protobuf
+                endpoint: http://localhost:4318
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nop]
+    metrics:
+      receivers: [otlp]
+      exporters: [prometheus]
