@@ -15,6 +15,7 @@ namespace Generator;
 /// End-to-end tests: every log call below is rewritten by the real source generator at compile time,
 /// so these cover the generated code as well as the runtime pieces it relies on.
 /// </summary>
+[Collection(AllocationMeasurementCollection.Name)]
 public class InterceptedLoggingTests
 {
     // A private nested reference type cannot be named by generated code; it is read back as object.

@@ -80,7 +80,9 @@ public class OtlpBufferLifecycleTests
             var commit = Task.Run(() => { start.SignalAndWait(); if (state.RemoveWriter()) Interlocked.Increment(ref owners); });
             start.SignalAndWait();
             if (state.Retire()) Interlocked.Increment(ref owners);
+#pragma warning disable xUnit1031 // a synchronous wait is the point: both sides must have finished
             commit.Wait();
+#pragma warning restore xUnit1031
 
             Assert.Equal(1, owners);
         }
