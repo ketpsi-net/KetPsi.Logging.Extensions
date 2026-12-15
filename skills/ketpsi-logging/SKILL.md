@@ -33,7 +33,7 @@ Every project that **contains log calls** must opt in to the interceptor namespa
 </PropertyGroup>
 ```
 
-> ⚠️ Without this property the compiler rejects the generated interceptors. If the generator itself fails to load, the compiler shows a `CS8032` warning, and KetPsi's `LogX($"...")` overloads then only release their buffers and **log nothing**. That usually means the SDK is too old for the analyzer's Roslyn version, so use the .NET 10 SDK or later (the .NET 11 SDK to target net11.0).
+> ⚠️ Without this property the compiler rejects the generated interceptors. If the generator itself fails to load, the compiler shows a `CS8032` warning, and KetPsi's `LogX($"...")` overloads then only release their buffers and **log nothing**. The generator needs Roslyn 4.12 or later, which every SDK that can target net9.0 has (the .NET 9.0.100 SDK and later); to target net11.0 you need the .NET 11 SDK. A `CS8032` or `CS9057` warning therefore usually means a pinned or very old compiler, for example an old `Microsoft.Net.Compilers.Toolset` package.
 
 ## 2. Register providers
 
@@ -98,12 +98,15 @@ The OTLP exporter binds `Logging:OpenTelemetry`:
 
 - The default endpoint is `http://localhost:4318/v1/logs`. OTLP/**HTTP** protobuf is the only transport (no gRPC).
 - `UseEndpoint(...)` in code takes precedence over the `Endpoint` setting.
+- The endpoint must be an absolute `http`/`https` URL (startup fails otherwise). A base URL without a path (`http://collector:4318`) gets `/v1/logs` appended; a URL with a path is used as given.
 - Resources from code and from config are merged. If both set the same key, the value from code wins.
 - Empty resource keys are dropped.
 - Default resources `telemetry.sdk.*` and `data_stream.type=logs` are added automatically.
 - Batches are flushed every 2 s, or sooner when a 64 KB buffer fills. Batch buffers are recycled, so the logging thread allocates nothing.
 - `IncludeFormattedMessage(false)` (or `"IncludeFormattedMessage": false` in config) sends the message template as the body instead of the rendered message. This is the OpenTelemetry SDK's default and saves about a third of the per-log CPU. Values are still sent as attributes.
 - When the collector can't keep up and the export queue is full, records are dropped *before* encoding (cheap), matching the SDK's batch processor.
+- Authentication: `AddHeader("Authorization", "...")` in code, `Logging:OpenTelemetry:Headers:{name}` in config, or the standard `OTEL_EXPORTER_OTLP_HEADERS` variable. Code wins over config, config over the environment.
+- `SetTimeout(...)` (or `Logging:OpenTelemetry:Timeout` in milliseconds, or `OTEL_EXPORTER_OTLP_TIMEOUT`) bounds each export request; the default is 10 s. `ConfigureHttpHandler(h => ...)` configures TLS, client certificates or a proxy.
 
 ## 3. Writing log calls
 
@@ -136,6 +139,8 @@ Format specifiers go after the `:` in each hole:
 | `{x:@Name:D6:mask:..2}` | Applies the standard format first, then masks the result. |
 
 An invalid mask range produces warning `KPL002` and falls back to `mask` (all but the last 4).
+
+Masking fails closed: when the range hides nothing for a given value (a value no longer than the N visible characters, an empty or inverted range, a range past the end), the whole value is masked. So `{pin:mask}` on `"1234"` writes `****`. A constant range that can never hide anything (`mask:5..2`, `mask:^1..^3`) gets warning `KPL004`.
 
 Message templates are rebuilt with `{Name}` placeholders. They are exported as `{OriginalFormat}`, which matches the standard .NET convention.
 
@@ -173,6 +178,8 @@ builder.Logging.AddZeroAllocConsole(c => c.UseSerializationContext(AppJsonContex
 
 The generator wires the context into every `:json` call site and also sets it as the runtime default. Without a context, `:json` falls back to reflection-based `JsonSerializer.Serialize`. That fallback fails under NativeAOT and is the only source of KetPsi's own trim/AOT warnings. Every type you log with `:json` must be registered on the context.
 
+A value that cannot be serialized never makes the log call throw: a type missing from the context under NativeAOT, a reference cycle, or a throwing getter is logged as the JSON string `"<json error: {ExceptionType}: {message}>"`. Search your logs for `json error` to find such call sites.
+
 ### NativeAOT and trimming
 
 The packages are NativeAOT-safe. Generated code registers each log-state type and each logged value type in a module initializer, so the providers never use `MakeGenericMethod` or other runtime reflection. Both providers read `Logging:Console` / `Logging:OpenTelemetry` explicitly rather than through the reflection binder, so `appsettings.json` settings apply under AOT too. The only remaining KetPsi trim/AOT warning comes from the `:json` reflection fallback; registering a serializer context fixes it.
@@ -189,10 +196,14 @@ The packages are NativeAOT-safe. Generated code registers each log-state type an
 | `attributes.exception.type` / `exception.message` | When an exception is passed |
 | `trace_id` / `span_id` | From `Activity.Current` |
 
+### Other logging providers
+
+Providers that are not KetPsi-aware (Serilog, Application Insights, the OpenTelemetry SDK, MEL's own console) still receive structured data from intercepted calls: the state is also an `IReadOnlyList<KeyValuePair<string, object?>>` with each value under its name plus `{OriginalFormat}`, like MEL's own state. Masked and `:json` values appear as their rendered text, never as the raw value. Only those providers box the state; KetPsi's own sinks never enumerate it.
+
 ## 5. Verifying it works
 
 - Set `EmitCompilerGeneratedFiles=true` and look for `obj/<cfg>/<tfm>/generated/KetPsi.Extensions.Logging.Generator/.../<Namespace_Class>_LogInterceptors.g.cs`. Each intercepted call shows up there as an `[InterceptsLocation]` method plus a matching `LogState_N` struct.
-- A call that binds to a KetPsi overload but can't be intercepted is a **build error** (`KPL001`/`KPL003`), not a silent no-op.
+- A call that binds to a KetPsi overload but can't be intercepted is a **build error** (`KPL001`/`KPL003`, or `KPL005` for code the generator cannot see, such as Razor), not a silent no-op.
 
 ## 6. Diagnostics and remaining limits
 
@@ -200,6 +211,8 @@ The packages are NativeAOT-safe. Generated code registers each log-state type an
 |---|---|---|---|
 | `KPL001` | Error | A logged **value type** is not accessible to generated code: a `private`/`protected` nested struct, a `file`-local struct, or a generic type parameter that isn't constrained to `class`. | Make the struct `internal` or `public`, or log one of its members. |
 | `KPL002` | Warning | Invalid `mask` range. | Use `mask`, `mask:N`, or `mask:start..end` with integer or `^integer` bounds. |
+| `KPL005` | Error | A KetPsi call ended up without an interceptor, so it would log nothing. Typically a `$"..."` log call in Razor (`@code`) or in another source generator's output, which the KetPsi generator cannot see. | Use a MEL message template there: `logger.LogWarning("Count is {Count}", count)`. |
+| `KPL004` | Warning | A constant `mask` range is empty or inverted (`mask:5..2`), so it never hides anything; the whole value is masked instead. | Put the start before the end. |
 | `KPL003` | Error | A KetPsi overload was called with something other than an interpolated string, such as a pre-built string variable. | Pass the interpolated string directly. |
 
 - Inaccessible **reference** types (private nested classes, anonymous types) are fine. They are logged as `object`: formatted through `ToString()`, and `:json` serializes their runtime type.

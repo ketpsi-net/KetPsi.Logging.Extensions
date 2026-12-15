@@ -13,8 +13,14 @@ internal sealed class ZeroAllocOtlpLoggerProvider : ILoggerProvider, ISupportExt
     public OtlpBatcher Batcher => _batcher;
 
     public ZeroAllocOtlpLoggerProvider(HttpClient httpClient, int queueCapacity, byte[] resources, bool includeFormattedMessage = true)
+        : this(new OtlpBatcher(httpClient, queueCapacity, resources), includeFormattedMessage)
     {
-        _batcher = new OtlpBatcher(httpClient, queueCapacity, resources);
+    }
+
+    /// <summary>Uses a batcher built by the caller (tests: export concurrency and request size).</summary>
+    internal ZeroAllocOtlpLoggerProvider(OtlpBatcher batcher, bool includeFormattedMessage = true)
+    {
+        _batcher = batcher;
         IncludeFormattedMessage = includeFormattedMessage;
     }
 
@@ -33,14 +39,16 @@ internal sealed class ZeroAllocOtlpLoggerProvider : ILoggerProvider, ISupportExt
 
     internal IExternalScopeProvider? ScopeProvider => _scopeProvider;
 
+    /// <summary>
+    /// Sends the buffered records and waits for the export queue to drain, bounded by the batcher's drain timeout.
+    /// Synchronous disposal (<c>using var factory = LoggerFactory.Create(...)</c>, <c>ServiceProvider.Dispose()</c>)
+    /// is how short-lived apps shut down, so returning before the last request was sent would lose their last logs.
+    /// </summary>
     public void Dispose()
     {
-        _batcher.Flush();
-        _ = _batcher.DisposeAsync().AsTask();
+        // The batcher's awaits use ConfigureAwait(false), so blocking here cannot deadlock on a SynchronizationContext.
+        _batcher.DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 
-    public async ValueTask DisposeAsync()
-    {
-        await _batcher.DisposeAsync().ConfigureAwait(false);
-    }
+    public ValueTask DisposeAsync() => _batcher.DisposeAsync();
 }

@@ -47,8 +47,8 @@ namespace Abstractions
         [InlineData("1234567890", 2, 6, "12****7890")]          // middle
         [InlineData("1234567890", 6, 10, "123456****")]         // to end
         [InlineData("1234567890", 0, 10, "**********")]         // full
-        [InlineData("1234567890", 5, 5, "1234567890")]          // empty range
-        [InlineData("1234567890", 8, 3, "1234567890")]          // start > end → no mask
+        [InlineData("1234567890", 5, 5, "**********")]          // empty range: fails closed
+        [InlineData("1234567890", 8, 3, "**********")]          // start > end: fails closed
         public void FormatTo_MasksCorrectly_FromStart(string input, int start, int end, string expected)
         {
             var m = new MaskedString(input, start, end);
@@ -57,11 +57,34 @@ namespace Abstractions
 
         [Theory]
         [InlineData("1234567890", 4, 0, "123456****")]          // last 4 chars (end = ^0)
-        [InlineData("1234567890", 3, 3, "1234567890")]          // empty from-end range
+        [InlineData("1234567890", 3, 3, "**********")]          // empty from-end range: fails closed
         public void FormatTo_MasksCorrectly_FromEnd(string input, int startFromEnd, int endFromEnd, string expected)
         {
             var m = new MaskedString(input, ^startFromEnd, ^endFromEnd);
             Assert.Equal(expected, TestHelpers.FormatToString(m));
+        }
+
+        // The default "mask" is 0..^4 (keep the last 4). A value with no more than 4 characters has nothing left to
+        // hide, so it is masked entirely instead of written in clear (a PIN, a CVV).
+        [Theory]
+        [InlineData("", "")]
+        [InlineData("1", "*")]
+        [InlineData("12", "**")]
+        [InlineData("123", "***")]
+        [InlineData("1234", "****")]
+        [InlineData("12345", "*2345")]
+        public void DefaultMask_HidesShortValuesEntirely(string input, string expected)
+        {
+            Assert.Equal(expected, TestHelpers.FormatToString(new MaskedString(input, 0, ^4)));
+            Assert.Equal(expected, TestHelpers.FormatToString(new MaskedSpanFormattable<string>(input, 0, ^4)));
+        }
+
+        [Fact]
+        public void KeepLastN_OnAValueOfExactlyNCharacters_HidesItEntirely()
+        {
+            string token = new('t', 32);
+
+            Assert.Equal(new string('*', 32), TestHelpers.FormatToString(new MaskedString(token, 0, ^32)));
         }
 
         [Fact]
@@ -115,11 +138,11 @@ namespace Abstractions
         // ---------- ToString fallback ----------
 
         [Fact]
-        public void ToString_ReturnsFallbackMessage()
+        public void ToString_ReturnsTheMaskedText()
         {
-            var m = new MaskedString("secret", 0, 6);
-            Assert.Equal("MaskedString fallback", m.ToString());
-            Assert.Equal("MaskedString fallback", m.ToString(null, null));
+            var m = new MaskedString("secret", 0, 3);
+            Assert.Equal("***ret", m.ToString());
+            Assert.Equal("***ret", m.ToString(null, null));
         }
 
         // ---------- IDeferredUtf8Formatter ----------

@@ -49,11 +49,13 @@ internal sealed class JsonConsoleFormatter : IZeroAllocConsoleFormatter
 
         jsonWriter.WriteString("Message"u8, msgBuffer.WrittenSpan);
 
-        if (ScopeContext.Current != null)
+        var scopes = ScopeContext.RentChain(out int scopeCount);
+        if (scopes != null)
         {
             jsonWriter.WriteStartArray("Scopes"u8);
-            WriteScopes(jsonWriter, ScopeContext.Current);
+            for (int i = 0; i < scopeCount; i++) jsonWriter.WriteStringValue(scopes[i]!.Text);
             jsonWriter.WriteEndArray();
+            ScopeContext.ReturnChain(scopes, scopeCount);
         }
 
         if (exception != null) jsonWriter.WriteString("Exception"u8, exception.ToString());
@@ -62,12 +64,6 @@ internal sealed class JsonConsoleFormatter : IZeroAllocConsoleFormatter
         jsonWriter.Flush();
 
         buffer.Write("\n"u8);
-    }
-
-    private static void WriteScopes(Utf8JsonWriter jsonWriter, ScopeNode node)
-    {
-        if (node.Parent != null) WriteScopes(jsonWriter, node.Parent);
-        jsonWriter.WriteStringValue(node.WrittenSpan);
     }
 
     private static ReadOnlySpan<byte> GetLogLevelString(LogLevel level) => level switch

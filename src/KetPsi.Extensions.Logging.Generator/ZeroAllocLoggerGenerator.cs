@@ -36,6 +36,14 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    private static readonly DiagnosticDescriptor MaskRangeHidesNothing = new(
+        id: "KPL004",
+        title: "Mask range hides nothing",
+        messageFormat: "Mask range '{0}' is empty or inverted, so it never hides any character. The whole value is masked instead. Use 'mask:start..end' with the start before the end.",
+        category: "KetPsi.Logging",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     private static readonly DiagnosticDescriptor NotInterceptable = new(
         id: "KPL003",
         title: "Log call cannot be intercepted",
@@ -48,11 +56,11 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         var logCallPipeline = context.SyntaxProvider.CreateSyntaxProvider(
+            // `logger.LogX(...)` is a member access; `logger?.LogX(...)` binds the member inside a conditional access.
             predicate: static (node, _) =>
                 node is InvocationExpressionSyntax { ArgumentList.Arguments.Count: > 0 } invocation &&
-                invocation.Expression is MemberAccessExpressionSyntax memberAccess &&
-                (memberAccess.Name.Identifier.ValueText.StartsWith("Log", StringComparison.Ordinal) ||
-                 memberAccess.Name.Identifier.ValueText == "StartScope"),
+                GetInvokedName(invocation) is { } name &&
+                (name.StartsWith("Log", StringComparison.Ordinal) || name == "StartScope"),
             transform: static (ctx, ct) => GetLogCall(ctx, ct))
             .Where(static x => x is not null)
             .Select(static (x, _) => x!);
@@ -84,6 +92,7 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
     private static string? GetInvokedName(InvocationExpressionSyntax invocation) => invocation.Expression switch
     {
         MemberAccessExpressionSyntax m => m.Name.Identifier.ValueText,
+        MemberBindingExpressionSyntax b => b.Name.Identifier.ValueText,
         SimpleNameSyntax s => s.Identifier.ValueText,
         _ => null,
     };
@@ -262,12 +271,17 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
             case IArrayTypeSymbol array:
                 return IsNameable(array.ElementType, compilation);
             case INamedTypeSymbol named:
-                if (named.IsAnonymousType || named.IsFileLocal) return false;
+                if (named.IsAnonymousType) return false;
+                // Generated code names the type from namespace scope, so every containing type must be nameable too:
+                // accessible, not file-local, and with nameable type arguments. Cache<T>.State, used inside Cache<T>,
+                // has the type argument T, which means nothing outside Cache<T>.
                 for (var current = named; current is not null; current = current.ContainingType)
                 {
+                    if (current.IsFileLocal) return false;
                     if (!compilation.IsSymbolAccessibleWithin(current.OriginalDefinition, compilation.Assembly)) return false;
+                    if (!current.TypeArguments.All(t => IsNameable(t, compilation))) return false;
                 }
-                return named.TypeArguments.All(t => IsNameable(t, compilation));
+                return true;
             default:
                 // Type parameters, pointers, dynamic and error types.
                 return false;
@@ -335,12 +349,29 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
             {
                 part.MaskStart = start;
                 part.MaskEnd = end;
+                if (NeverHides(start, end))
+                    diagnostics.Add(Diagnostic.Create(MaskRangeHidesNothing, interpolation.FormatClause!.GetLocation(), range));
                 return;
             }
         }
 
         diagnostics.Add(Diagnostic.Create(InvalidMaskRange, interpolation.FormatClause!.GetLocation(), range));
     }
+
+    /// <summary>
+    /// True when <c>start..end</c> is empty for every value length: both bounds count from the same side and the start
+    /// is not before the end (<c>5..2</c>, <c>3..3</c>, <c>^1..^3</c>). Mixed bounds depend on the length.
+    /// </summary>
+    private static bool NeverHides(string start, string end)
+    {
+        bool startFromEnd = start[0] == '^', endFromEnd = end[0] == '^';
+        if (startFromEnd != endFromEnd) return false;
+        if (!int.TryParse(start.TrimStart('^'), out int s) || !int.TryParse(end.TrimStart('^'), out int e)) return false;
+        return startFromEnd ? s <= e : s >= e;
+    }
+
+    private const string PropertyType = "global::System.Collections.Generic.KeyValuePair<string, object>";
+    private const string PropertyListType = "global::System.Collections.Generic.IReadOnlyList<" + PropertyType + ">";
 
     private static string DeriveName(ExpressionSyntax expression, int index) => Unparenthesize(expression) switch
     {
@@ -491,7 +522,9 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
         }
 
         // 1. STATE STRUCT
-        sb.AppendLine($"        internal readonly struct {structName} : {AbstractionsNs}.IDeferredUtf8Formatter, {AbstractionsNs}.IStructuredLogState");
+        // Also a MEL-style property list, so providers that are not KetPsi-aware (Serilog, Application Insights, the
+        // OpenTelemetry SDK) get named values and {OriginalFormat}. It boxes only when such a provider enumerates it.
+        sb.AppendLine($"        internal readonly struct {structName} : {AbstractionsNs}.IDeferredUtf8Formatter, {AbstractionsNs}.IStructuredLogState, {PropertyListType}");
         sb.AppendLine("        {");
 
         foreach (var arg in args) sb.AppendLine($"            private readonly {AbstractionsNs}.LogParameter<{GetWrapperType(arg)}> _arg{arg.Index};");
@@ -576,6 +609,31 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
         sb.AppendLine("                FormatTo(buffer);");
         sb.AppendLine("                return global::System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);");
         sb.AppendLine("            }");
+        sb.AppendLine();
+
+        // The property list for providers that are not KetPsi-aware: each value under its name, then {OriginalFormat},
+        // like MEL's own state. Masked and JSON values are handed over as their rendered text, never the raw value.
+        sb.AppendLine($"            public int Count => {args.Count + 1};");
+        sb.AppendLine();
+        sb.AppendLine($"            public {PropertyType} this[int index] => index switch");
+        sb.AppendLine("            {");
+        foreach (var arg in args)
+        {
+            string value = arg.Kind is LogPartKind.Mask or LogPartKind.Json or LogPartKind.JsonIndexed
+                ? $"_arg{arg.Index}.Value.ToString()"
+                : $"_arg{arg.Index}.Value";
+            sb.AppendLine($"                {arg.Index} => new {PropertyType}(_arg{arg.Index}.Name, (object){value}),");
+        }
+        sb.AppendLine($"                {args.Count} => new {PropertyType}(\"{{OriginalFormat}}\", {template}),");
+        sb.AppendLine("                _ => throw new global::System.ArgumentOutOfRangeException(nameof(index)),");
+        sb.AppendLine("            };");
+        sb.AppendLine();
+        sb.AppendLine($"            public global::System.Collections.Generic.IEnumerator<{PropertyType}> GetEnumerator()");
+        sb.AppendLine("            {");
+        sb.AppendLine("                for (int i = 0; i < Count; i++) yield return this[i];");
+        sb.AppendLine("            }");
+        sb.AppendLine();
+        sb.AppendLine("            global::System.Collections.IEnumerator global::System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();");
 
         sb.AppendLine("        }");
         sb.AppendLine();

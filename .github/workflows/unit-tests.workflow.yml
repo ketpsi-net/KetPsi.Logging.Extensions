@@ -3,51 +3,61 @@ name: Tests
 on:
   pull_request:
     branches:
-      - develop
+      - dev
       - main
+      - release
       - release/**
+  # Also test what lands on the long-lived branches (merges, direct pushes).
+  push:
+    branches:
+      - dev
+      - main
+      - release
+
+# Jobs get only the permissions they declare.
+permissions:
+  contents: read
 
 jobs:
-  test-prerequisite:
-    runs-on: self-hosted
-    outputs:
-      should_run_test: ${{ steps.check-branches.outputs.should_run_test }}
-    steps:
-      - name: CheckBranches
-        id: check-branches
-        run: |
-          if [[ ($GITHUB_BASE_REF == "main" && ! $GITHUB_HEAD_REF =~ release/*) ||
-               ($GITHUB_BASE_REF == "develop" && $GITHUB_HEAD_REF != "main" && ! $GITHUB_HEAD_REF =~ release/*) ||
-               ($GITHUB_BASE_REF =~ release/* && $GITHUB_HEAD_REF != "main" && $GITHUB_HEAD_REF != "develop") ]]; then
-             echo "should_run_test=true" >> $GITHUB_OUTPUT
-          else 
-             echo "should_run_test=false" >> $GITHUB_OUTPUT
-          fi
+  flow:
+    uses: ketpsi-net/Workflows/.github/workflows/branch-flow.yml@036ab0d0fe26be1f3cbb72139e39db92e6faa2c4 # v2
+    with:
+      development-branch: dev
+      release-branch-pattern: release*
+
   tests:
-    runs-on: self-hosted
-    permissions: write-all
-    needs: [test-prerequisite]
-    if: needs.test-prerequisite.outputs.should_run_test == 'true'
+    needs: flow
+    if: needs.flow.outputs.should-run == 'true'
+    uses: ketpsi-net/Workflows/.github/workflows/dotnet-tests.yml@036ab0d0fe26be1f3cbb72139e39db92e6faa2c4 # v2
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    with:
+      # Pull requests run untrusted code, so they build on fresh GitHub-hosted runners, never on the self-hosted
+      # runner that packs and publishes releases.
+      runs-on: ubuntu-latest
+      test-projects: tests/KetPsi.Extensions.Logging.Tests/KetPsi.Extensions.Logging.Tests.csproj
+      coverage-minimum: 45
+
+  # Builds everything, including the example and the benchmarks, which the test project does not reference.
+  build:
+    needs: flow
+    if: needs.flow.outputs.should-run == 'true'
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v2
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '11.x'
-      - name: Run tests
-        run: dotnet test tests/KetPsi.Extensions.Logging.Tests/KetPsi.Extensions.Logging.Tests.csproj /p:CollectCoverage=true /p:CoverletOutputFormat=cobertura --logger:"junit;LogFilePath=test-result.xml;MethodFormat=Class;FailureBodyFormat=Verbose"
+          dotnet-version: 11.x
+      - run: dotnet build KetPsi.Logging.Extensions.slnx -c Release
 
-      - name: Archive code coverage results
-        uses: 5monkeys/cobertura-action@master
-        with:
-          path: tests/KetPsi.Extensions.Logging.Tests/coverage.cobertura.xml
-          name: code-coverage-report
-          minimum_coverage: 45
-
-      - name: Archive test results
-        uses: mikepenz/action-junit-report@v4
-        with:
-          name: test-report
-          path: tests/KetPsi.Extensions.Logging.Tests/test-result.xml
+  # Publishes the smoke app with Native AOT, fails on any trim/AOT warning, then runs it: both sinks, :json with a
+  # serializer context, masking, scopes and exceptions must reach an in-process OTLP listener.
+  aot:
+    needs: flow
+    if: needs.flow.outputs.should-run == 'true'
+    uses: ketpsi-net/Workflows/.github/workflows/dotnet-aot-smoke.yml@036ab0d0fe26be1f3cbb72139e39db92e6faa2c4 # v2
+    with:
+      runs-on: ubuntu-latest
+      project: tests/KetPsi.Extensions.Logging.AotSmoke/KetPsi.Extensions.Logging.AotSmoke.csproj

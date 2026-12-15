@@ -159,17 +159,18 @@ internal sealed class SimpleConsoleFormatter : IZeroAllocConsoleFormatter, IDisp
 
     private static void WriteScopes(IBufferWriter<byte> buffer, SimpleConsoleFormatterOptions? options)
     {
-        WriteScopeNode(buffer, ScopeContext.Current!, options);
-    }
-
-    private static void WriteScopeNode(IBufferWriter<byte> buffer, ScopeNode node, SimpleConsoleFormatterOptions? options)
-    {
         if (!options?.IncludeScopes ?? true) return;
 
-        if (node.Parent != null) WriteScopeNode(buffer, node.Parent, options);
-        buffer.Write("=> "u8);
-        buffer.Write(node.WrittenSpan);
-        buffer.Write(" "u8);
+        var scopes = ScopeContext.RentChain(out int count);
+        if (scopes is null) return;
+
+        for (int i = 0; i < count; i++)
+        {
+            buffer.Write("=> "u8);
+            buffer.Write(scopes[i]!.Text);
+            buffer.Write(" "u8);
+        }
+        ScopeContext.ReturnChain(scopes, count);
     }
 
     private static void WriteString(IBufferWriter<byte> buffer, string value)

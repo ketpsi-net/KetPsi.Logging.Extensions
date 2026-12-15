@@ -63,5 +63,12 @@ public readonly struct MaskedSpanFormattable<T> : ISpanFormattable, IDeferredUtf
     }
 
     public string ToString(string? format, IFormatProvider? formatProvider) => ToString();
-    public override string ToString() => "MaskedSpanFormattable fallback";
+
+    /// <summary>The masked text (allocates; sinks use <see cref="FormatTo"/>). Never the unmasked value.</summary>
+    public override string ToString()
+    {
+        var buffer = new ArrayBufferWriter<byte>(64);
+        FormatTo(buffer);
+        return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
 }

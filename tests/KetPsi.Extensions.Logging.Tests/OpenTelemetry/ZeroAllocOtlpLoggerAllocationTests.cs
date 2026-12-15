@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 
 namespace OpenTelemetry;
 
+[Collection(AllocationMeasurementCollection.Name)]
 public class ZeroAllocOtlpLoggerAllocationTests
 {
     private sealed class NoOpHandler : HttpMessageHandler

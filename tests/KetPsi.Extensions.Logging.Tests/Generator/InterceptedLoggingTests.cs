@@ -15,6 +15,7 @@ namespace Generator;
 /// End-to-end tests: every log call below is rewritten by the real source generator at compile time,
 /// so these cover the generated code as well as the runtime pieces it relies on.
 /// </summary>
+[Collection(AllocationMeasurementCollection.Name)]
 public class InterceptedLoggingTests
 {
     // A private nested reference type cannot be named by generated code; it is read back as object.
@@ -290,6 +291,42 @@ public class InterceptedLoggingTests
 
         public string ToString(string? format, IFormatProvider? formatProvider) => "W" + A;
         public override string ToString() => "W" + A;
+    }
+
+    [Fact]
+    public void NullConditionalCalls_AreIntercepted()
+    {
+        var recorder = new RecordingLogger();
+        RecordingLogger? logger = recorder;
+        int id = 7;
+
+        logger?.LogError($"failed {id:@Id}");
+        Assert.Equal(1, recorder.Calls);
+        Assert.Equal("failed 7", recorder.MessageText);
+        Assert.Equal(LogLevel.Error, recorder.Level);
+
+        var ex = new InvalidOperationException("boom");
+        logger?.LogWarning(new EventId(5, "evt"), ex, $"warn {id:@Id}");
+        Assert.Equal(2, recorder.Calls);
+        Assert.Equal("warn 7", recorder.MessageText);
+        Assert.Same(ex, recorder.Exception);
+        Assert.Equal(5, recorder.EventId.Id);
+
+        using (logger?.StartScope($"scope {id:@Id}"))
+        {
+            Assert.Equal("scope 7", recorder.ScopeText);
+        }
+    }
+
+    [Fact]
+    public void NullConditionalCalls_OnANullLogger_DoNothing()
+    {
+        RecordingLogger? logger = null;
+        int evaluated = 0;
+
+        logger?.LogInformation($"never {++evaluated:@N}");
+
+        Assert.Equal(0, evaluated);
     }
 }
 

@@ -17,5 +17,13 @@
 
         /// <summary>Rendered message (true) or message template (false) as the log body.</summary>
         public bool IncludeFormattedMessage { get; set; } = true;
+
+        /// <summary>HTTP headers sent with every export request (from the environment, then configuration).</summary>
+        public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>How long one export request may take. The OpenTelemetry specification's default is 10 seconds.</summary>
+        public TimeSpan Timeout { get; set; } = DefaultTimeout;
+
+        public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
     }
 }
