@@ -236,3 +236,7 @@ _Pvt_Extensions
 
 # FAKE - F# Make
 .fake/
+
+# BenchmarkDotNet output
+.bdn/
+BenchmarkDotNet.Artifacts/
