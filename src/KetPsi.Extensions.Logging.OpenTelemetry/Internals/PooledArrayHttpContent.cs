@@ -19,6 +19,12 @@ internal sealed class PooledArrayHttpContent : HttpContent
         await stream.WriteAsync(_buffer.AsMemory(0, _length)).ConfigureAwait(false);
     }
 
+    // HttpClient.Send (the export threads' synchronous path) serializes through this; the base class throws.
+    protected override void SerializeToStream(Stream stream, System.Net.TransportContext? context, CancellationToken cancellationToken)
+    {
+        stream.Write(_buffer, 0, _length);
+    }
+
     protected override bool TryComputeLength(out long length)
     {
         length = _length;
