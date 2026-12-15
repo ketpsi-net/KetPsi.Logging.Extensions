@@ -27,7 +27,9 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     // Single-reader worker: one reusable request buffer instead of renting ~64 KB per POST.
     private byte[] _networkBuffer = [];
 
+    private long _enqueuedBatches;
     private long _exportedBatches;
+    private long _failedBatches;
     private long _droppedBatches;
     private long _droppedRecords;
 
@@ -39,7 +41,19 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     private readonly ConcurrentDictionary<string, byte[]> _scopeBytesCache = new(StringComparer.Ordinal);
 
     /// <summary>Batches handed to the HTTP worker (diagnostics).</summary>
+    internal long EnqueuedBatches => Interlocked.Read(ref _enqueuedBatches);
+
+    /// <summary>Batches the collector accepted with a 2xx response (diagnostics).</summary>
     internal long ExportedBatches => Interlocked.Read(ref _exportedBatches);
+
+    /// <summary>Batches that were sent but not delivered: a non-retryable status, or retries exhausted (diagnostics).</summary>
+    internal long FailedBatches => Interlocked.Read(ref _failedBatches);
+
+    /// <summary>Delay before the first retry; doubled for each further attempt (settable by tests).</summary>
+    internal TimeSpan RetryBaseDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    private const int MaxSendAttempts = 4;
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(30);
 
     /// <summary>Batches dropped because the export queue was full (diagnostics).</summary>
     internal long DroppedBatches => Interlocked.Read(ref _droppedBatches);
@@ -225,13 +239,14 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         Interlocked.Increment(ref _queuedBatches);
         if (_channel.Writer.TryWrite(new BatchPayload(state.Array, state.BytesWritten, [], state)))
         {
-            Interlocked.Increment(ref _exportedBatches);
+            Interlocked.Increment(ref _enqueuedBatches);
         }
         else
         {
             // Export queue full (collector slower than the producers): drop the batch but keep the buffer.
             Interlocked.Decrement(ref _queuedBatches);
             Interlocked.Increment(ref _droppedBatches);
+            KetPsiOtlpEventSource.Log.BatchDropped();
             ReturnBuffer(state);
         }
     }
@@ -406,11 +421,15 @@ internal sealed class OtlpBatcher : IAsyncDisposable
                             _networkBuffer = new byte[Math.Max(totalRequestSize, BufferCapacity * 2)];
                         int bytesWritten = StitchNetworkPayload(batch, _networkBuffer);
 
-                        using var content = new PooledArrayHttpContent(_networkBuffer, bytesWritten);
-                        using var response = await _httpClient.PostAsync(string.Empty, content, _cts.Token).ConfigureAwait(false);
+                        if (await SendWithRetriesAsync(bytesWritten).ConfigureAwait(false))
+                            Interlocked.Increment(ref _exportedBatches);
+                        else
+                            Interlocked.Increment(ref _failedBatches);
                     }
-                    catch (Exception)
+                    catch (Exception ex)
                     {
+                        Interlocked.Increment(ref _failedBatches);
+                        KetPsiOtlpEventSource.Log.ExportFailed(ex.GetType().Name + ": " + ex.Message, 0, 1);
                     }
                     finally
                     {
@@ -423,6 +442,79 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         catch (Exception)
         {
         }
+    }
+
+    /// <summary>
+    /// Posts the stitched request in <see cref="_networkBuffer"/>. Following the OTLP/HTTP specification, 429, 502,
+    /// 503 and 504 responses and transport errors are retried with exponential backoff (honouring Retry-After, at
+    /// most <see cref="MaxRetryDelay"/>); any other non-2xx status is final. Shutdown cancels pending retries.
+    /// Returns whether the collector accepted the batch.
+    /// </summary>
+    private async Task<bool> SendWithRetriesAsync(int length)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            int statusCode = 0;
+            string reason;
+            TimeSpan? retryAfter = null;
+            bool retryable;
+
+            try
+            {
+                using var content = new PooledArrayHttpContent(_networkBuffer, length);
+                using var response = await _httpClient.PostAsync(string.Empty, content, _cts.Token).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode) return true;
+
+                statusCode = (int)response.StatusCode;
+                reason = response.ReasonPhrase ?? "Non-success status code.";
+                retryable = statusCode is 429 or 502 or 503 or 504;
+                retryAfter = GetRetryAfter(response);
+            }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            {
+                KetPsiOtlpEventSource.Log.ExportFailed("Exporter shut down before the batch was sent.", 0, attempt);
+                return false;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+            {
+                // Connection failures, and HttpClient.Timeout (an OperationCanceledException not caused by shutdown).
+                reason = ex.GetType().Name + ": " + ex.Message;
+                retryable = true;
+            }
+
+            if (!retryable || attempt == MaxSendAttempts)
+            {
+                KetPsiOtlpEventSource.Log.ExportFailed(reason, statusCode, attempt);
+                return false;
+            }
+
+            TimeSpan delay = retryAfter ?? TimeSpan.FromTicks(RetryBaseDelay.Ticks << (attempt - 1));
+            if (delay > MaxRetryDelay) delay = MaxRetryDelay;
+            KetPsiOtlpEventSource.Log.ExportRetrying(statusCode, attempt, (int)delay.TotalMilliseconds);
+
+            try
+            {
+                await Task.Delay(delay, _cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                KetPsiOtlpEventSource.Log.ExportFailed("Exporter shut down while waiting to retry.", statusCode, attempt);
+                return false;
+            }
+        }
+    }
+
+    private static TimeSpan? GetRetryAfter(HttpResponseMessage response)
+    {
+        var retryAfter = response.Headers.RetryAfter;
+        if (retryAfter is null) return null;
+        if (retryAfter.Delta is { } delta) return delta < TimeSpan.Zero ? TimeSpan.Zero : delta;
+        if (retryAfter.Date is { } date)
+        {
+            var wait = date - DateTimeOffset.UtcNow;
+            return wait < TimeSpan.Zero ? TimeSpan.Zero : wait;
+        }
+        return null;
     }
 
     public async ValueTask DisposeAsync()

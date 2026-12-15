@@ -96,5 +96,25 @@ Empty resource attribute keys are rejected (Elasticsearch-safe).
 [ HTTP worker → OTLP/HTTP protobuf ]
 ```
 
+## Delivery and troubleshooting
+
+Each batch is posted to the endpoint as one OTLP/HTTP protobuf request. As the OTLP specification describes, `429`, `502`, `503` and `504` responses and connection errors are retried up to three times with exponential backoff (starting at 1 s, honouring `Retry-After`, at most 30 s per wait). Any other non-success status, such as `400`, `401`, `404` or `413`, drops the batch.
+
+The exporter cannot log its own failures through `ILogger`, because that would log into itself. Like the OpenTelemetry SDK, it reports them through an `EventSource` named `KetPsi-Extensions-Logging-OpenTelemetry`:
+
+| Event | Level | Meaning |
+|---|---|---|
+| `ExportFailed` | Error | A batch was not delivered (status code, reason, attempts). |
+| `ExportRetrying` | Warning | A send failed with a retryable outcome and will be retried. |
+| `BatchDropped` | Warning | The export queue was full, so a batch was dropped. |
+
+To watch them in a running process:
+
+```bash
+dotnet-trace collect --process-id <pid> --providers KetPsi-Extensions-Logging-OpenTelemetry
+```
+
+Under NativeAOT, event sources are off unless the app sets `<EventSourceSupport>true</EventSourceSupport>`.
+
 ## License
 MIT License
