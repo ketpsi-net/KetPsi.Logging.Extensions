@@ -10,7 +10,20 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     private readonly HttpClient _httpClient;
     private readonly Channel<BatchPayload> _channel;
     private readonly CancellationTokenSource _cts;
-    private readonly Task[] _workerTasks;
+    private readonly Thread[] _workers;
+
+    // Export threads block on these kernel events (no spinning): _dataReady is signalled for every queued batch,
+    // _shutdown once on dispose. The SDK's batch processor waits the same way.
+    private readonly AutoResetEvent _dataReady = new(false);
+    private readonly ManualResetEvent _shutdown = new(false);
+    private readonly TaskCompletionSource _workersDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _runningWorkers;
+
+    // Set once a synchronous HttpClient.Send turned out to be unsupported (a custom handler, HTTP/2).
+    private volatile bool _sendSynchronouslyUnsupported;
+
+    /// <summary>False once the handler turned out not to support synchronous sends (tests).</summary>
+    internal bool SendsSynchronously => !_sendSynchronouslyUnsupported;
     private readonly Task _timerTask;
 
     private BufferState _active;
@@ -118,8 +131,16 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         };
         _channel = Channel.CreateBounded<BatchPayload>(channelOptions);
         _cts = new CancellationTokenSource();
-        _workerTasks = new Task[ExportWorkers];
-        for (int i = 0; i < _workerTasks.Length; i++) _workerTasks[i] = Task.Run(ExportLoopAsync);
+        // Dedicated background threads, not thread-pool work: an async loop wakes thread-pool threads for every
+        // batch and every response, and each of them spins before it sleeps again. Measured against a collector,
+        // that spinning cost about a third of the exporter's CPU.
+        _runningWorkers = ExportWorkers;
+        _workers = new Thread[ExportWorkers];
+        for (int i = 0; i < _workers.Length; i++)
+        {
+            _workers[i] = new Thread(ExportLoop) { IsBackground = true, Name = "KetPsi OTLP export" };
+            _workers[i].Start();
+        }
         _timerTask = Task.Run(TimerLoopAsync);
     }
 
@@ -258,6 +279,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         if (_channel.Writer.TryWrite(new BatchPayload(state.Array, state.BytesWritten, [], state)))
         {
             Interlocked.Increment(ref _enqueuedBatches);
+            _dataReady.Set();
         }
         else
         {
@@ -473,58 +495,98 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     }
 
     /// <summary>
-    /// One of <see cref="ExportWorkers"/> concurrent export loops. Each request carries the next queued batch plus
-    /// whatever else is already queued, up to about <see cref="_maxRequestBytes"/>: under backlog one round trip
-    /// carries many batches, so throughput is not capped at one 64 KB buffer per round trip, and a lone batch is
-    /// still sent at once (nothing waits for a request to fill up).
+    /// One of <see cref="ExportWorkers"/> export threads. Each request carries the next queued batch plus whatever
+    /// else is already queued, up to about <see cref="_maxRequestBytes"/>: under backlog one round trip carries many
+    /// batches, so throughput is not capped at one 64 KB buffer per round trip, and a lone batch is still sent at
+    /// once (nothing waits for a request to fill up). With the queue empty the thread blocks on a kernel event.
+    /// On dispose the channel is completed; the threads drain what is queued and then exit.
     /// </summary>
-    private async Task ExportLoopAsync()
+    private void ExportLoop()
     {
         var reader = _channel.Reader;
         var request = new RequestScratch(_maxRequestBytes / BufferCapacity + 2);
+        WaitHandle[] wakeUp = [_dataReady, _shutdown];
 
         try
         {
-            // Not cancelled by the token: on dispose the channel is completed and the queue drained.
-            while (await reader.WaitToReadAsync().ConfigureAwait(false))
+            while (true)
             {
-                while (TakeRequest(reader, request))
+                if (TakeRequest(reader, request))
                 {
-                    int batches = request.Batches.Count;
-                    try
-                    {
-                        CollectScopes(request);
-                        int size = RequestSize(request);
-                        if (request.Network.Length < size)
-                            request.Network = new byte[Math.Max(size, Math.Max(BufferCapacity * 2, request.Network.Length * 2))];
-                        int written = Stitch(request, request.Network);
-
-                        if (await SendWithRetriesAsync(request.Network, written).ConfigureAwait(false))
-                            Interlocked.Add(ref _exportedBatches, batches);
-                        else
-                            Interlocked.Add(ref _failedBatches, batches);
-                    }
-                    catch (Exception ex)
-                    {
-                        Interlocked.Add(ref _failedBatches, batches);
-                        KetPsiOtlpEventSource.Log.ExportFailed(ex.GetType().Name + ": " + ex.Message, 0, 1);
-                    }
-                    finally
-                    {
-                        for (int b = 0; b < request.Batches.Count; b++)
-                        {
-                            var batch = request.Batches[b];
-                            if (batch.Owner != null) ReturnBuffer(batch.Owner);
-                            else ArrayPool<byte>.Shared.Return(batch.Buffer);
-                        }
-                        request.Clear();
-                    }
+                    SendRequest(request);
+                    continue;
                 }
+
+                // Completed and drained: shutting down. The writer is completed before _shutdown is set.
+                if (reader.Completion.IsCompleted) return;
+                WaitHandle.WaitAny(wakeUp);
             }
         }
         catch (Exception)
         {
+            // An exception escaping a dedicated thread would take the process down.
         }
+        finally
+        {
+            if (Interlocked.Decrement(ref _runningWorkers) == 0) _workersDone.TrySetResult();
+        }
+    }
+
+    private void SendRequest(RequestScratch request)
+    {
+        int batches = request.Batches.Count;
+        try
+        {
+            CollectScopes(request);
+            int size = RequestSize(request);
+            if (request.Network.Length < size)
+                request.Network = new byte[Math.Max(size, Math.Max(BufferCapacity * 2, request.Network.Length * 2))];
+            int written = Stitch(request, request.Network);
+
+            if (SendWithRetries(request.Network, written))
+                Interlocked.Add(ref _exportedBatches, batches);
+            else
+                Interlocked.Add(ref _failedBatches, batches);
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Add(ref _failedBatches, batches);
+            KetPsiOtlpEventSource.Log.ExportFailed(ex.GetType().Name + ": " + ex.Message, 0, 1);
+        }
+        finally
+        {
+            for (int b = 0; b < request.Batches.Count; b++)
+            {
+                var batch = request.Batches[b];
+                if (batch.Owner != null) ReturnBuffer(batch.Owner);
+                else ArrayPool<byte>.Shared.Return(batch.Buffer);
+            }
+            request.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Posts on the calling export thread. A synchronous send blocks this thread in the socket call instead of
+    /// handing the response to thread-pool continuations. Handlers that cannot send synchronously (a custom
+    /// HttpMessageHandler, HTTP/2) throw NotSupportedException; from then on the batcher waits on SendAsync.
+    /// </summary>
+    private HttpResponseMessage Post(byte[] buffer, int length)
+    {
+        if (!_sendSynchronouslyUnsupported)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, (Uri?)null) { Content = new PooledArrayHttpContent(buffer, length) };
+            try
+            {
+                return _httpClient.Send(request, _cts.Token);
+            }
+            catch (NotSupportedException)
+            {
+                _sendSynchronouslyUnsupported = true;
+            }
+        }
+
+        using var asyncRequest = new HttpRequestMessage(HttpMethod.Post, (Uri?)null) { Content = new PooledArrayHttpContent(buffer, length) };
+        return _httpClient.SendAsync(asyncRequest, _cts.Token).GetAwaiter().GetResult();
     }
 
     /// <summary>Takes queued batches into <paramref name="request"/> until about the request size limit. Never waits.</summary>
@@ -546,7 +608,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     /// <see cref="MaxRetryDelay"/>); any other non-2xx status is final. Shutdown cancels pending retries.
     /// Returns whether the collector accepted the request.
     /// </summary>
-    private async Task<bool> SendWithRetriesAsync(byte[] buffer, int length)
+    private bool SendWithRetries(byte[] buffer, int length)
     {
         for (int attempt = 1; ; attempt++)
         {
@@ -557,8 +619,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
 
             try
             {
-                using var content = new PooledArrayHttpContent(buffer, length);
-                using var response = await _httpClient.PostAsync(string.Empty, content, _cts.Token).ConfigureAwait(false);
+                using var response = Post(buffer, length);
                 if (response.IsSuccessStatusCode) return true;
 
                 statusCode = (int)response.StatusCode;
@@ -588,11 +649,8 @@ internal sealed class OtlpBatcher : IAsyncDisposable
             if (delay > MaxRetryDelay) delay = MaxRetryDelay;
             KetPsiOtlpEventSource.Log.ExportRetrying(statusCode, attempt, (int)delay.TotalMilliseconds);
 
-            try
-            {
-                await Task.Delay(delay, _cts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
+            // Signalled (true) when shutdown cancels the token.
+            if (_cts.Token.WaitHandle.WaitOne(delay))
             {
                 KetPsiOtlpEventSource.Log.ExportFailed("Exporter shut down while waiting to retry.", statusCode, attempt);
                 return false;
@@ -634,16 +692,11 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         // Send what is buffered, then let the worker drain the queue before stopping.
         Flush();
         _channel.Writer.TryComplete();
+        _shutdown.Set();
         // Bound the drain: an unreachable collector must not stall shutdown on HTTP timeouts.
         _cts.CancelAfter(DrainTimeout);
 
-        try
-        {
-            await Task.WhenAll(_workerTasks).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-        }
+        await _workersDone.Task.ConfigureAwait(false);
 
         await _cts.CancelAsync().ConfigureAwait(false);
         try
@@ -655,6 +708,8 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         }
 
         _cts.Dispose();
+        // _dataReady and _shutdown are left to their finalizers: a logging thread that queued a batch just before
+        // the channel was completed may still signal _dataReady, and must not hit a disposed handle.
     }
 
     internal readonly struct BatchPayload(byte[] buffer, int length, byte[] scopeBytes, BufferState? owner = null)
