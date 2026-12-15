@@ -92,8 +92,9 @@ public class OtlpCategoryBatchingTests
         }
         await provider.DisposeAsync();
 
+        Assert.Equal(3, provider.Batcher.EnqueuedBatches); // 128 + 128 + 10 segments
+        // Queued batches may share a request; either way there is one ScopeLogs per category in each request.
         var requests = handler.Bodies.Select(body => OtlpTestDecoder.Decode(body)).ToList();
-        Assert.Equal(3, requests.Count); // 128 + 128 + 10 segments
         Assert.All(requests, r => Assert.True(r.AllScopeLogs.Count() <= 2));
 
         var bodies = requests.SelectMany(r => r.AllRecords).Select(r => r.Body).ToHashSet();

@@ -10,7 +10,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     private readonly HttpClient _httpClient;
     private readonly Channel<BatchPayload> _channel;
     private readonly CancellationTokenSource _cts;
-    private readonly Task _workerTask;
+    private readonly Task[] _workerTasks;
     private readonly Task _timerTask;
 
     private BufferState _active;
@@ -24,8 +24,18 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     private readonly Stack<BufferState> _freeBuffers;
     private readonly int _maxFreeBuffers;
 
-    // Single-reader worker: one reusable request buffer instead of renting ~64 KB per POST.
-    private byte[] _networkBuffer = [];
+    /// <summary>Concurrent export requests by default. One slow request (a distant collector, TLS, a proxy) no
+    /// longer holds up everything queued behind it.</summary>
+    internal const int DefaultMaxConcurrentExports = 2;
+
+    /// <summary>Default upper bound, approximately, of one request: queued batches are coalesced up to this size.
+    /// Well below the OpenTelemetry Collector's default 20 MiB request limit.</summary>
+    internal const int DefaultMaxRequestBytes = 1024 * 1024;
+
+    private readonly int _maxRequestBytes;
+
+    /// <summary>Number of concurrent export loops (tests).</summary>
+    internal int ExportWorkers { get; }
 
     private long _enqueuedBatches;
     private long _exportedBatches;
@@ -83,14 +93,18 @@ internal sealed class OtlpBatcher : IAsyncDisposable
 
     public void RecordDiscarded() => Interlocked.Increment(ref _discardedRecords);
 
-    public OtlpBatcher(HttpClient httpClient, int queueCapacity, byte[] resource)
+    public OtlpBatcher(HttpClient httpClient, int queueCapacity, byte[] resource,
+        int maxConcurrentExports = DefaultMaxConcurrentExports, int maxRequestBytes = DefaultMaxRequestBytes)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _spinLock = new SpinLock(enableThreadOwnerTracking: false);
+        ExportWorkers = Math.Max(1, maxConcurrentExports);
+        _maxRequestBytes = Math.Max(maxRequestBytes, BufferCapacity);
 
-        // Every buffer is either active, queued, being sent, or free; this bounds the free list.
+        // Every buffer is either active, queued, in a request being sent, or free; this bounds the free list.
         _queueCapacity = queueCapacity;
-        _maxFreeBuffers = queueCapacity + 4;
+        int inFlight = ExportWorkers * (_maxRequestBytes / BufferCapacity + 1);
+        _maxFreeBuffers = queueCapacity + inFlight + 4;
         _freeBuffers = new Stack<BufferState>(Math.Min(_maxFreeBuffers, 64));
         _active = RentBuffer(BufferCapacity);
 
@@ -99,12 +113,13 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         var channelOptions = new BoundedChannelOptions(queueCapacity)
         {
             SingleWriter = false,
-            SingleReader = true,
+            SingleReader = ExportWorkers == 1,
             FullMode = BoundedChannelFullMode.Wait
         };
         _channel = Channel.CreateBounded<BatchPayload>(channelOptions);
         _cts = new CancellationTokenSource();
-        _workerTask = Task.Run(ProcessQueueAsync);
+        _workerTasks = new Task[ExportWorkers];
+        for (int i = 0; i < _workerTasks.Length; i++) _workerTasks[i] = Task.Run(ExportLoopAsync);
         _timerTask = Task.Run(TimerLoopAsync);
     }
 
@@ -302,9 +317,11 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     }
 
     // ------------------------------------------------------------------
-    // A batch is a list of segments (consecutive records of one category). The request carries one ScopeLogs per
-    // distinct category, in order of first appearance, holding that category's segments back to back.
-    // A payload without a segmented owner (tests) is one segment with the payload's ScopeBytes.
+    // A request carries one or more batches, and a batch is a list of segments (consecutive records of one
+    // category). The request has one ScopeLogs per distinct category, in order of first appearance across its
+    // batches, holding that category's segments back to back in write order. Scope bytes are cached per category,
+    // so the same category has the same array in every batch. A payload without a segmented owner (tests) is one
+    // segment with the payload's ScopeBytes.
     // ------------------------------------------------------------------
 
     private static bool IsSegmented(in BatchPayload batch) => batch.Owner is { SegmentCount: > 0 };
@@ -319,125 +336,188 @@ internal sealed class OtlpBatcher : IAsyncDisposable
     private static int SegmentEnd(in BatchPayload batch, int i)
         => IsSegmented(batch) && i + 1 < batch.Owner!.SegmentCount ? batch.Owner.SegmentStarts[i + 1] : batch.Length;
 
-    /// <summary>True when segment <paramref name="i"/> is the first of its category (it opens a ScopeLogs).</summary>
-    private static bool OpensScopeLogs(in BatchPayload batch, int i)
+    /// <summary>
+    /// One export worker's reusable state: the batches of the request being sent, its distinct categories with
+    /// their total record bytes, and the network buffer the request is stitched into. Allocated once per worker.
+    /// </summary>
+    internal sealed class RequestScratch(int batchCapacity)
     {
-        byte[] scope = SegmentScope(batch, i);
-        for (int j = 0; j < i; j++)
+        public readonly List<BatchPayload> Batches = new(batchCapacity);
+        public byte[][] Scopes = new byte[8][];
+        public int[] RecordBytes = new int[8];
+        public int ScopeCount;
+        public byte[] Network = [];
+
+        public void Clear()
         {
-            if (ReferenceEquals(SegmentScope(batch, j), scope)) return false;
+            Batches.Clear();
+            Array.Clear(Scopes, 0, ScopeCount);
+            ScopeCount = 0;
         }
-        return true;
     }
 
-    /// <summary>Total record bytes of the category of segment <paramref name="first"/>, from that segment on.</summary>
-    private static int CategoryRecordsLength(in BatchPayload batch, int first)
+    /// <summary>Finds the request's distinct categories, in order of first appearance, and their record bytes.</summary>
+    private static void CollectScopes(RequestScratch request)
     {
-        byte[] scope = SegmentScope(batch, first);
-        int total = 0;
-        for (int k = first; k < SegmentCount(batch); k++)
+        request.ScopeCount = 0;
+        for (int b = 0; b < request.Batches.Count; b++)
         {
-            if (ReferenceEquals(SegmentScope(batch, k), scope)) total += SegmentEnd(batch, k) - SegmentStart(batch, k);
+            var batch = request.Batches[b];
+            for (int i = 0; i < SegmentCount(batch); i++)
+            {
+                byte[] scope = SegmentScope(batch, i);
+                int k = 0;
+                while (k < request.ScopeCount && !ReferenceEquals(request.Scopes[k], scope)) k++;
+                if (k == request.ScopeCount)
+                {
+                    if (k == request.Scopes.Length)
+                    {
+                        Array.Resize(ref request.Scopes, k * 2);
+                        Array.Resize(ref request.RecordBytes, k * 2);
+                    }
+                    request.Scopes[k] = scope;
+                    request.RecordBytes[k] = 0;
+                    request.ScopeCount++;
+                }
+                request.RecordBytes[k] += SegmentEnd(batch, i) - SegmentStart(batch, i);
+            }
         }
-        return total;
     }
 
-    private static int ScopeLogsSize(in BatchPayload batch)
+    private int ResourceLogsPayloadSize(RequestScratch request)
     {
-        int total = 0;
-        for (int i = 0; i < SegmentCount(batch); i++)
+        int resourceSize = _cachedResourceBytes.Length;
+        int total = 1 + ProtobufMath.GetVarIntSize((ulong)resourceSize) + resourceSize;
+        for (int k = 0; k < request.ScopeCount; k++)
         {
-            if (!OpensScopeLogs(batch, i)) continue;
-            int payload = SegmentScope(batch, i).Length + CategoryRecordsLength(batch, i);
+            int payload = request.Scopes[k].Length + request.RecordBytes[k];
             total += 1 + ProtobufMath.GetVarIntSize((ulong)payload) + payload;
         }
         return total;
     }
 
-    internal int CalculateTotalRequestSize(in BatchPayload batch)
+    /// <summary>Exact size of the stitched request. <see cref="CollectScopes"/> must have run.</summary>
+    private int RequestSize(RequestScratch request)
     {
-        int resourceSize = _cachedResourceBytes.Length;
-        int resourceEnvelope = 1 + ProtobufMath.GetVarIntSize((ulong)resourceSize) + resourceSize;
-        int resourceLogsPayload = resourceEnvelope + ScopeLogsSize(batch);
-
-        return 1 + ProtobufMath.GetVarIntSize((ulong)resourceLogsPayload) + resourceLogsPayload;
+        int payload = ResourceLogsPayloadSize(request);
+        return 1 + ProtobufMath.GetVarIntSize((ulong)payload) + payload;
     }
 
-    internal int StitchNetworkPayload(BatchPayload batch, byte[] networkBuffer)
+    /// <summary>Writes the ExportLogsServiceRequest. <see cref="CollectScopes"/> must have run.</summary>
+    private int Stitch(RequestScratch request, byte[] networkBuffer)
     {
         int resourceSize = _cachedResourceBytes.Length;
-        int resourceEnvelopeSize = 1 + ProtobufMath.GetVarIntSize((ulong)resourceSize) + resourceSize;
-        int resourceLogsPayloadSize = resourceEnvelopeSize + ScopeLogsSize(batch);
-
         var writer = new ZeroAllocProtobufWriter(networkBuffer);
 
         // ExportLogsServiceRequest.resource_logs = 1
         writer.WriteTag(1, 2);
-        writer.WriteVarInt((ulong)resourceLogsPayloadSize);
+        writer.WriteVarInt((ulong)ResourceLogsPayloadSize(request));
 
         // ResourceLogs.resource = 1
         writer.WriteTag(1, 2);
         writer.WriteVarInt((ulong)resourceSize);
         writer.WriteRawBytes(_cachedResourceBytes);
 
-        int segments = SegmentCount(batch);
-        for (int i = 0; i < segments; i++)
+        for (int k = 0; k < request.ScopeCount; k++)
         {
-            if (!OpensScopeLogs(batch, i)) continue;
-            byte[] scope = SegmentScope(batch, i);
+            byte[] scope = request.Scopes[k];
 
             // ResourceLogs.scope_logs = 2
             writer.WriteTag(2, 2);
-            writer.WriteVarInt((ulong)(scope.Length + CategoryRecordsLength(batch, i)));
+            writer.WriteVarInt((ulong)(scope.Length + request.RecordBytes[k]));
 
             // ScopeLogs.scope (InstrumentationScope.name = logger category)
             writer.WriteRawBytes(scope);
 
-            // ScopeLogs.log_records: every segment of this category, in write order
-            for (int k = i; k < segments; k++)
+            // ScopeLogs.log_records: every segment of this category, in write order across the batches
+            for (int b = 0; b < request.Batches.Count; b++)
             {
-                if (!ReferenceEquals(SegmentScope(batch, k), scope)) continue;
-                int start = SegmentStart(batch, k);
-                writer.WriteRawBytes(batch.Buffer.AsSpan(start, SegmentEnd(batch, k) - start));
+                var batch = request.Batches[b];
+                for (int i = 0; i < SegmentCount(batch); i++)
+                {
+                    if (!ReferenceEquals(SegmentScope(batch, i), scope)) continue;
+                    int start = SegmentStart(batch, i);
+                    writer.WriteRawBytes(batch.Buffer.AsSpan(start, SegmentEnd(batch, i) - start));
+                }
             }
         }
 
         return writer.BytesWritten;
     }
 
-    private async Task ProcessQueueAsync()
+    /// <summary>Size of a request carrying only <paramref name="batch"/> (tests).</summary>
+    internal int CalculateTotalRequestSize(in BatchPayload batch)
+    {
+        var request = new RequestScratch(1);
+        request.Batches.Add(batch);
+        CollectScopes(request);
+        return RequestSize(request);
+    }
+
+    /// <summary>Stitches a request carrying only <paramref name="batch"/> (tests).</summary>
+    internal int StitchNetworkPayload(BatchPayload batch, byte[] networkBuffer)
+    {
+        var request = new RequestScratch(1);
+        request.Batches.Add(batch);
+        CollectScopes(request);
+        return Stitch(request, networkBuffer);
+    }
+
+    /// <summary>Stitches a request carrying <paramref name="batches"/>, in order (tests).</summary>
+    internal int StitchNetworkPayload(IReadOnlyList<BatchPayload> batches, byte[] networkBuffer)
+    {
+        var request = new RequestScratch(batches.Count);
+        request.Batches.AddRange(batches);
+        CollectScopes(request);
+        return Stitch(request, networkBuffer);
+    }
+
+    /// <summary>
+    /// One of <see cref="ExportWorkers"/> concurrent export loops. Each request carries the next queued batch plus
+    /// whatever else is already queued, up to about <see cref="_maxRequestBytes"/>: under backlog one round trip
+    /// carries many batches, so throughput is not capped at one 64 KB buffer per round trip, and a lone batch is
+    /// still sent at once (nothing waits for a request to fill up).
+    /// </summary>
+    private async Task ExportLoopAsync()
     {
         var reader = _channel.Reader;
+        var request = new RequestScratch(_maxRequestBytes / BufferCapacity + 2);
 
         try
         {
             // Not cancelled by the token: on dispose the channel is completed and the queue drained.
             while (await reader.WaitToReadAsync().ConfigureAwait(false))
             {
-                while (reader.TryRead(out var batch))
+                while (TakeRequest(reader, request))
                 {
-                    Interlocked.Decrement(ref _queuedBatches);
+                    int batches = request.Batches.Count;
                     try
                     {
-                        int totalRequestSize = CalculateTotalRequestSize(batch);
-                        if (_networkBuffer.Length < totalRequestSize)
-                            _networkBuffer = new byte[Math.Max(totalRequestSize, BufferCapacity * 2)];
-                        int bytesWritten = StitchNetworkPayload(batch, _networkBuffer);
+                        CollectScopes(request);
+                        int size = RequestSize(request);
+                        if (request.Network.Length < size)
+                            request.Network = new byte[Math.Max(size, Math.Max(BufferCapacity * 2, request.Network.Length * 2))];
+                        int written = Stitch(request, request.Network);
 
-                        if (await SendWithRetriesAsync(bytesWritten).ConfigureAwait(false))
-                            Interlocked.Increment(ref _exportedBatches);
+                        if (await SendWithRetriesAsync(request.Network, written).ConfigureAwait(false))
+                            Interlocked.Add(ref _exportedBatches, batches);
                         else
-                            Interlocked.Increment(ref _failedBatches);
+                            Interlocked.Add(ref _failedBatches, batches);
                     }
                     catch (Exception ex)
                     {
-                        Interlocked.Increment(ref _failedBatches);
+                        Interlocked.Add(ref _failedBatches, batches);
                         KetPsiOtlpEventSource.Log.ExportFailed(ex.GetType().Name + ": " + ex.Message, 0, 1);
                     }
                     finally
                     {
-                        if (batch.Owner != null) ReturnBuffer(batch.Owner);
-                        else ArrayPool<byte>.Shared.Return(batch.Buffer);
+                        for (int b = 0; b < request.Batches.Count; b++)
+                        {
+                            var batch = request.Batches[b];
+                            if (batch.Owner != null) ReturnBuffer(batch.Owner);
+                            else ArrayPool<byte>.Shared.Return(batch.Buffer);
+                        }
+                        request.Clear();
                     }
                 }
             }
@@ -447,13 +527,26 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         }
     }
 
+    /// <summary>Takes queued batches into <paramref name="request"/> until about the request size limit. Never waits.</summary>
+    private bool TakeRequest(ChannelReader<BatchPayload> reader, RequestScratch request)
+    {
+        int bytes = 0;
+        while (bytes < _maxRequestBytes && reader.TryRead(out var batch))
+        {
+            Interlocked.Decrement(ref _queuedBatches);
+            request.Batches.Add(batch);
+            bytes += batch.Length;
+        }
+        return request.Batches.Count > 0;
+    }
+
     /// <summary>
-    /// Posts the stitched request in <see cref="_networkBuffer"/>. Following the OTLP/HTTP specification, 429, 502,
-    /// 503 and 504 responses and transport errors are retried with exponential backoff (honouring Retry-After, at
-    /// most <see cref="MaxRetryDelay"/>); any other non-2xx status is final. Shutdown cancels pending retries.
-    /// Returns whether the collector accepted the batch.
+    /// Posts a stitched request. Following the OTLP/HTTP specification, 429, 502, 503 and 504 responses and
+    /// transport errors are retried with exponential backoff (honouring Retry-After, at most
+    /// <see cref="MaxRetryDelay"/>); any other non-2xx status is final. Shutdown cancels pending retries.
+    /// Returns whether the collector accepted the request.
     /// </summary>
-    private async Task<bool> SendWithRetriesAsync(int length)
+    private async Task<bool> SendWithRetriesAsync(byte[] buffer, int length)
     {
         for (int attempt = 1; ; attempt++)
         {
@@ -464,7 +557,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
 
             try
             {
-                using var content = new PooledArrayHttpContent(_networkBuffer, length);
+                using var content = new PooledArrayHttpContent(buffer, length);
                 using var response = await _httpClient.PostAsync(string.Empty, content, _cts.Token).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode) return true;
 
@@ -546,7 +639,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
 
         try
         {
-            await _workerTask.ConfigureAwait(false);
+            await Task.WhenAll(_workerTasks).ConfigureAwait(false);
         }
         catch (Exception)
         {

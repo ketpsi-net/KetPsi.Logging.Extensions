@@ -13,8 +13,14 @@ internal sealed class ZeroAllocOtlpLoggerProvider : ILoggerProvider, ISupportExt
     public OtlpBatcher Batcher => _batcher;
 
     public ZeroAllocOtlpLoggerProvider(HttpClient httpClient, int queueCapacity, byte[] resources, bool includeFormattedMessage = true)
+        : this(new OtlpBatcher(httpClient, queueCapacity, resources), includeFormattedMessage)
     {
-        _batcher = new OtlpBatcher(httpClient, queueCapacity, resources);
+    }
+
+    /// <summary>Uses a batcher built by the caller (tests: export concurrency and request size).</summary>
+    internal ZeroAllocOtlpLoggerProvider(OtlpBatcher batcher, bool includeFormattedMessage = true)
+    {
+        _batcher = batcher;
         IncludeFormattedMessage = includeFormattedMessage;
     }
 
