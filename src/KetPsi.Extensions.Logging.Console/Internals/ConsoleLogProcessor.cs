@@ -10,6 +10,10 @@ public sealed class ConsoleLogProcessor : IDisposable
     private readonly Stream _stdout;
     private readonly Stream _stderr;
     private readonly CancellationTokenSource _cts = new();
+    private int _disposed;
+
+    /// <summary>How long <see cref="Dispose"/> waits for queued lines to be written before giving up.</summary>
+    internal static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(2);
 
 
     public ConsoleLogProcessor(Stream? stdout = null, Stream? stderr = null)
@@ -24,7 +28,9 @@ public sealed class ConsoleLogProcessor : IDisposable
 
         _stdout = stdout ?? System.Console.OpenStandardOutput();
         _stderr = stderr ?? System.Console.OpenStandardError();
-        _processTask = Task.Factory.StartNew(ProcessQueueAsync, TaskCreationOptions.LongRunning);
+        // Task.Run unwraps the async loop, so _processTask completes when the loop does (StartNew would complete at
+        // the loop's first await, and Dispose would stop waiting before anything was written).
+        _processTask = Task.Run(ProcessQueueAsync);
     }
 
     public void Enqueue(ReadOnlySpan<byte> payload, bool isErrorStream)
@@ -45,42 +51,74 @@ public sealed class ConsoleLogProcessor : IDisposable
     {
         var reader = _messageQueue.Reader;
 
-        try
+        // Not cancelled by the token: Dispose completes the channel, and the loop writes every queued line before it
+        // ends. The token only aborts a write that is stuck after the drain timeout.
+        while (await reader.WaitToReadAsync().ConfigureAwait(false))
         {
-            while (await reader.WaitToReadAsync(_cts.Token))
+            while (reader.TryRead(out LogPayload log))
             {
-                while (reader.TryRead(out LogPayload log))
+                try
                 {
-                    try
-                    {
-                        var stream = log.IsErrorStream ? _stderr : _stdout;
-                        await stream.WriteAsync(log.RentedBuffer.AsMemory(0, log.Length), _cts.Token);
-                    }
-                    catch
-                    {
-                        // Suppress console write failures (e.g., container pipe closed)
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(log.RentedBuffer);
-                    }
+                    var stream = log.IsErrorStream ? _stderr : _stdout;
+                    await stream.WriteAsync(log.RentedBuffer.AsMemory(0, log.Length), _cts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Suppress console write failures (e.g., container pipe closed, or the drain timed out)
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(log.RentedBuffer);
                 }
             }
         }
-        catch (OperationCanceledException)
+
+        try
         {
-            //skip
+            await _stdout.FlushAsync(_cts.Token).ConfigureAwait(false);
+            await _stderr.FlushAsync(_cts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Nothing left to do on shutdown.
         }
     }
 
+    /// <summary>
+    /// Writes every queued line, waiting at most <see cref="DrainTimeout"/>, then closes the streams. If the output is
+    /// stuck (a blocked pipe, a paused console), the pending write is cancelled so shutdown does not hang.
+    /// </summary>
     public void Dispose()
     {
-        _messageQueue.Writer.TryComplete();
-        _cts.Cancel();
-        _processTask.Wait(TimeSpan.FromSeconds(2)); // Allow flush on shutdown
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-        _stdout.Dispose();
-        _stderr.Dispose();
-        _cts.Dispose();
+        _messageQueue.Writer.TryComplete();
+        bool drained = WaitQuietly(DrainTimeout);
+        if (!drained)
+        {
+            _cts.Cancel();
+            drained = WaitQuietly(TimeSpan.FromMilliseconds(250));
+        }
+
+        // Disposing the streams under a write that is still running could fault it in odd ways; leave them to the
+        // process exit in that case.
+        if (drained)
+        {
+            _stdout.Dispose();
+            _stderr.Dispose();
+            _cts.Dispose();
+        }
+    }
+
+    private bool WaitQuietly(TimeSpan timeout)
+    {
+        try
+        {
+            return _processTask.Wait(timeout);
+        }
+        catch (AggregateException)
+        {
+            return true; // the loop ended (with a fault it already suppressed per line)
+        }
     }
 }
