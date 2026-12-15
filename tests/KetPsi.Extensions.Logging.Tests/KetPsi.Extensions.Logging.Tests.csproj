@@ -26,6 +26,8 @@
 			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
 			<PrivateAssets>all</PrivateAssets>
 		</PackageReference>
+		<!-- Runs the generator in-process (Generator/GeneratorHarness.cs) to test its diagnostics. -->
+		<PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.12.0" />
 		<PackageReference Include="JunitXml.TestLogger" Version="8.0.0">
 			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
 			<PrivateAssets>all</PrivateAssets>
@@ -36,7 +38,8 @@
 		<ProjectReference Include="..\..\src\KetPsi.Extensions.Logging.Abstractions\KetPsi.Extensions.Logging.Abstractions.csproj" />
 		<ProjectReference Include="..\..\src\KetPsi.Extensions.Logging.Console\KetPsi.Extensions.Logging.Console.csproj" />
 		<ProjectReference Include="..\..\src\KetPsi.Extensions.Logging.OpenTelemetry\KetPsi.Extensions.Logging.OpenTelemetry.csproj" />
-		<ProjectReference Include="..\..\src\KetPsi.Extensions.Logging.Generator\KetPsi.Extensions.Logging.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+		<!-- Analyzer: intercepts the log calls written in these tests. Referenced too, so GeneratorHarness can run it. -->
+		<ProjectReference Include="..\..\src\KetPsi.Extensions.Logging.Generator\KetPsi.Extensions.Logging.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="true" />
 	</ItemGroup>
 
 	<ItemGroup>

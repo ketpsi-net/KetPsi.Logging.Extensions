@@ -116,6 +116,8 @@ logger.LogInformation($"Payment processed on card {cardNumber:@Card:mask:4..8}")
 // Output: Payment processed on card 4532****1092
 ```
 
+Masking fails closed: when the range would hide nothing for a value, the whole value is masked. `{pin:@Pin:mask}` keeps the last 4 characters visible, so a 4-digit PIN or a 3-digit CVV is written as `****` or `***`, never in clear. A constant range that can never hide anything, such as `mask:5..2`, also gets warning `KPL004` at build time.
+
 ---
 
 ### 3. Zero-Alloc Inline JSON (`:json`)

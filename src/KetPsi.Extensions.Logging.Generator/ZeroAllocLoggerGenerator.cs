@@ -36,6 +36,14 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    private static readonly DiagnosticDescriptor MaskRangeHidesNothing = new(
+        id: "KPL004",
+        title: "Mask range hides nothing",
+        messageFormat: "Mask range '{0}' is empty or inverted, so it never hides any character. The whole value is masked instead. Use 'mask:start..end' with the start before the end.",
+        category: "KetPsi.Logging",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     private static readonly DiagnosticDescriptor NotInterceptable = new(
         id: "KPL003",
         title: "Log call cannot be intercepted",
@@ -336,11 +344,25 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
             {
                 part.MaskStart = start;
                 part.MaskEnd = end;
+                if (NeverHides(start, end))
+                    diagnostics.Add(Diagnostic.Create(MaskRangeHidesNothing, interpolation.FormatClause!.GetLocation(), range));
                 return;
             }
         }
 
         diagnostics.Add(Diagnostic.Create(InvalidMaskRange, interpolation.FormatClause!.GetLocation(), range));
+    }
+
+    /// <summary>
+    /// True when <c>start..end</c> is empty for every value length: both bounds count from the same side and the start
+    /// is not before the end (<c>5..2</c>, <c>3..3</c>, <c>^1..^3</c>). Mixed bounds depend on the length.
+    /// </summary>
+    private static bool NeverHides(string start, string end)
+    {
+        bool startFromEnd = start[0] == '^', endFromEnd = end[0] == '^';
+        if (startFromEnd != endFromEnd) return false;
+        if (!int.TryParse(start.TrimStart('^'), out int s) || !int.TryParse(end.TrimStart('^'), out int e)) return false;
+        return startFromEnd ? s <= e : s >= e;
     }
 
     private static string DeriveName(ExpressionSyntax expression, int index) => Unparenthesize(expression) switch

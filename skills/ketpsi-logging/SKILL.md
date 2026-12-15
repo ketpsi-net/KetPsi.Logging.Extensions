@@ -140,6 +140,8 @@ Format specifiers go after the `:` in each hole:
 
 An invalid mask range produces warning `KPL002` and falls back to `mask` (all but the last 4).
 
+Masking fails closed: when the range hides nothing for a given value (a value no longer than the N visible characters, an empty or inverted range, a range past the end), the whole value is masked. So `{pin:mask}` on `"1234"` writes `****`. A constant range that can never hide anything (`mask:5..2`, `mask:^1..^3`) gets warning `KPL004`.
+
 Message templates are rebuilt with `{Name}` placeholders. They are exported as `{OriginalFormat}`, which matches the standard .NET convention.
 
 ### Scopes
@@ -203,6 +205,7 @@ The packages are NativeAOT-safe. Generated code registers each log-state type an
 |---|---|---|---|
 | `KPL001` | Error | A logged **value type** is not accessible to generated code: a `private`/`protected` nested struct, a `file`-local struct, or a generic type parameter that isn't constrained to `class`. | Make the struct `internal` or `public`, or log one of its members. |
 | `KPL002` | Warning | Invalid `mask` range. | Use `mask`, `mask:N`, or `mask:start..end` with integer or `^integer` bounds. |
+| `KPL004` | Warning | A constant `mask` range is empty or inverted (`mask:5..2`), so it never hides anything; the whole value is masked instead. | Put the start before the end. |
 | `KPL003` | Error | A KetPsi overload was called with something other than an interpolated string, such as a pre-built string variable. | Pass the interpolated string directly. |
 
 - Inaccessible **reference** types (private nested classes, anonymous types) are fine. They are logged as `object`: formatted through `ToString()`, and `:json` serializes their runtime type.
