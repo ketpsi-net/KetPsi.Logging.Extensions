@@ -48,11 +48,11 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         var logCallPipeline = context.SyntaxProvider.CreateSyntaxProvider(
+            // `logger.LogX(...)` is a member access; `logger?.LogX(...)` binds the member inside a conditional access.
             predicate: static (node, _) =>
                 node is InvocationExpressionSyntax { ArgumentList.Arguments.Count: > 0 } invocation &&
-                invocation.Expression is MemberAccessExpressionSyntax memberAccess &&
-                (memberAccess.Name.Identifier.ValueText.StartsWith("Log", StringComparison.Ordinal) ||
-                 memberAccess.Name.Identifier.ValueText == "StartScope"),
+                GetInvokedName(invocation) is { } name &&
+                (name.StartsWith("Log", StringComparison.Ordinal) || name == "StartScope"),
             transform: static (ctx, ct) => GetLogCall(ctx, ct))
             .Where(static x => x is not null)
             .Select(static (x, _) => x!);
@@ -84,6 +84,7 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
     private static string? GetInvokedName(InvocationExpressionSyntax invocation) => invocation.Expression switch
     {
         MemberAccessExpressionSyntax m => m.Name.Identifier.ValueText,
+        MemberBindingExpressionSyntax b => b.Name.Identifier.ValueText,
         SimpleNameSyntax s => s.Identifier.ValueText,
         _ => null,
     };
