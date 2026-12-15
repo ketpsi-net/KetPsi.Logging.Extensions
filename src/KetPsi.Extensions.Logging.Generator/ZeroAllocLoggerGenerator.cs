@@ -271,12 +271,17 @@ public partial class ZeroAllocLoggerGenerator : IIncrementalGenerator
             case IArrayTypeSymbol array:
                 return IsNameable(array.ElementType, compilation);
             case INamedTypeSymbol named:
-                if (named.IsAnonymousType || named.IsFileLocal) return false;
+                if (named.IsAnonymousType) return false;
+                // Generated code names the type from namespace scope, so every containing type must be nameable too:
+                // accessible, not file-local, and with nameable type arguments. Cache<T>.State, used inside Cache<T>,
+                // has the type argument T, which means nothing outside Cache<T>.
                 for (var current = named; current is not null; current = current.ContainingType)
                 {
+                    if (current.IsFileLocal) return false;
                     if (!compilation.IsSymbolAccessibleWithin(current.OriginalDefinition, compilation.Assembly)) return false;
+                    if (!current.TypeArguments.All(t => IsNameable(t, compilation))) return false;
                 }
-                return named.TypeArguments.All(t => IsNameable(t, compilation));
+                return true;
             default:
                 // Type parameters, pointers, dynamic and error types.
                 return false;
