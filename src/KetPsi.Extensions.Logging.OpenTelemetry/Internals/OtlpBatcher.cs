@@ -517,7 +517,23 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         return null;
     }
 
-    public async ValueTask DisposeAsync()
+    private readonly Lock _disposeLock = new();
+    private Task? _disposal;
+
+    /// <summary>
+    /// Sends what is buffered and waits (at most <see cref="DrainTimeout"/> for the HTTP work) until the queue is
+    /// drained. Safe to call more than once and from several threads: every call awaits the same shutdown.
+    /// </summary>
+    public ValueTask DisposeAsync()
+    {
+        lock (_disposeLock)
+        {
+            _disposal ??= DisposeCoreAsync();
+            return new ValueTask(_disposal);
+        }
+    }
+
+    private async Task DisposeCoreAsync()
     {
         // Send what is buffered, then let the worker drain the queue before stopping.
         Flush();
@@ -533,7 +549,7 @@ internal sealed class OtlpBatcher : IAsyncDisposable
         {
         }
 
-        await _cts.CancelAsync();
+        await _cts.CancelAsync().ConfigureAwait(false);
         try
         {
             await _timerTask.ConfigureAwait(false);
