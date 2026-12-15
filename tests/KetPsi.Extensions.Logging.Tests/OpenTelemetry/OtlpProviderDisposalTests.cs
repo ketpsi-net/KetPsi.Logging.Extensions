@@ -88,7 +88,9 @@ public class OtlpProviderDisposalTests
                 SynchronizationContext.SetSynchronizationContext(new BlockingContext());
                 provider.Dispose();
             });
+#pragma warning disable xUnit1031 // a bounded synchronous wait is how this test detects a deadlock
             Assert.True(dispose.Wait(TimeSpan.FromSeconds(10)), "Dispose deadlocked.");
+#pragma warning restore xUnit1031
         }
         finally
         {
