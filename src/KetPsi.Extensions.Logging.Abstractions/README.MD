@@ -83,6 +83,8 @@ This package is typically consumed implicitly by the specific KetPsi logger impl
 </PropertyGroup>
 ```
 
+Build with the .NET 9 SDK (9.0.100) or later, or the .NET 11 SDK to target `net11.0`. The source generator needs Roslyn 4.12, which those SDKs include.
+
 Once configured, standard string interpolation is transformed into a zero-allocation operation:
 
 ```csharp

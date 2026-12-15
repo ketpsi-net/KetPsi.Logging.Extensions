@@ -33,7 +33,7 @@ Every project that **contains log calls** must opt in to the interceptor namespa
 </PropertyGroup>
 ```
 
-> ⚠️ Without this property the compiler rejects the generated interceptors. If the generator itself fails to load, the compiler shows a `CS8032` warning, and KetPsi's `LogX($"...")` overloads then only release their buffers and **log nothing**. That usually means the SDK is too old for the analyzer's Roslyn version, so use the .NET 10 SDK or later (the .NET 11 SDK to target net11.0).
+> ⚠️ Without this property the compiler rejects the generated interceptors. If the generator itself fails to load, the compiler shows a `CS8032` warning, and KetPsi's `LogX($"...")` overloads then only release their buffers and **log nothing**. The generator needs Roslyn 4.12 or later, which every SDK that can target net9.0 has (the .NET 9.0.100 SDK and later); to target net11.0 you need the .NET 11 SDK. A `CS8032` or `CS9057` warning therefore usually means a pinned or very old compiler, for example an old `Microsoft.Net.Compilers.Toolset` package.
 
 ## 2. Register providers
 
