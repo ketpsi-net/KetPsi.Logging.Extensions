@@ -203,7 +203,7 @@ Providers that are not KetPsi-aware (Serilog, Application Insights, the OpenTele
 ## 5. Verifying it works
 
 - Set `EmitCompilerGeneratedFiles=true` and look for `obj/<cfg>/<tfm>/generated/KetPsi.Extensions.Logging.Generator/.../<Namespace_Class>_LogInterceptors.g.cs`. Each intercepted call shows up there as an `[InterceptsLocation]` method plus a matching `LogState_N` struct.
-- A call that binds to a KetPsi overload but can't be intercepted is a **build error** (`KPL001`/`KPL003`), not a silent no-op.
+- A call that binds to a KetPsi overload but can't be intercepted is a **build error** (`KPL001`/`KPL003`, or `KPL005` for code the generator cannot see, such as Razor), not a silent no-op.
 
 ## 6. Diagnostics and remaining limits
 
@@ -211,6 +211,7 @@ Providers that are not KetPsi-aware (Serilog, Application Insights, the OpenTele
 |---|---|---|---|
 | `KPL001` | Error | A logged **value type** is not accessible to generated code: a `private`/`protected` nested struct, a `file`-local struct, or a generic type parameter that isn't constrained to `class`. | Make the struct `internal` or `public`, or log one of its members. |
 | `KPL002` | Warning | Invalid `mask` range. | Use `mask`, `mask:N`, or `mask:start..end` with integer or `^integer` bounds. |
+| `KPL005` | Error | A KetPsi call ended up without an interceptor, so it would log nothing. Typically a `$"..."` log call in Razor (`@code`) or in another source generator's output, which the KetPsi generator cannot see. | Use a MEL message template there: `logger.LogWarning("Count is {Count}", count)`. |
 | `KPL004` | Warning | A constant `mask` range is empty or inverted (`mask:5..2`), so it never hides anything; the whole value is masked instead. | Put the start before the end. |
 | `KPL003` | Error | A KetPsi overload was called with something other than an interpolated string, such as a pre-built string variable. | Pass the interpolated string directly. |
 
