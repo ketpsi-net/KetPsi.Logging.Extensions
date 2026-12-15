@@ -43,6 +43,19 @@ public class OtlpBatcherTests
         }
     }
 
+    /// <summary>Holds every request until <see cref="Release"/> completes, so a sent buffer is not recycled yet.</summary>
+    private sealed class HoldingHttpMessageHandler : HttpMessageHandler
+    {
+        public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await Release.Task.ConfigureAwait(false);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
     private sealed class CapturingHttpMessageHandler : HttpMessageHandler
     {
         private readonly ConcurrentQueue<CapturedPost> _posts;
@@ -240,18 +253,28 @@ public class OtlpBatcherTests
     [Fact]
     public async Task Reserve_WhenFull_RetiresOldBuffer_AndAllocatesNew()
     {
-        await using var batcher = CreateBatcher(CreateNoopClient());
+        // The retired buffer is exported at once. Hold the request: otherwise an export thread can send it and
+        // return it to the free list before Reserve rents the next buffer, and Reserve then takes the same
+        // buffer back and resets it, so IsRetired is false and the arrays are the same.
+        var handler = new HoldingHttpMessageHandler();
+        await using var batcher = CreateBatcher(new HttpClient(handler) { BaseAddress = new Uri("http://127.0.0.1:4318/v1/logs") });
+        try
+        {
+            const int almostFull = 65536 - 8;
+            batcher.Reserve(almostFull, TestScope, out var oldState);
+            batcher.Commit(oldState);
 
-        const int almostFull = 65536 - 8;
-        batcher.Reserve(almostFull, TestScope, out var oldState);
-        batcher.Commit(oldState);
+            batcher.Reserve(64, TestScope, out var newState);
 
-        batcher.Reserve(64, TestScope, out var newState);
-
-        Assert.True(oldState.IsRetired);
-        Assert.NotSame(oldState.Array, newState.Array);
-        Assert.Equal(64, newState.BytesWritten);
-        batcher.Commit(newState);
+            Assert.True(oldState.IsRetired);
+            Assert.NotSame(oldState.Array, newState.Array);
+            Assert.Equal(64, newState.BytesWritten);
+            batcher.Commit(newState);
+        }
+        finally
+        {
+            handler.Release.TrySetResult();
+        }
     }
 
     // ==================================================================
