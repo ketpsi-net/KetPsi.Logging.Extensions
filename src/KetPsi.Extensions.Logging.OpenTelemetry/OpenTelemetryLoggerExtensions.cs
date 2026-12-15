@@ -54,7 +54,7 @@ namespace KetPsi.Extensions.Logging.OpenTelemetry
                 // when the ZeroAllocOtlpLoggerProvider is disposed on app shutdown.
                 var client = new HttpClient(handler, disposeHandler: true)
                 {
-                    BaseAddress = new Uri(string.IsNullOrEmpty(otlp.Endpoint) ? opt.Endpoint : otlp.Endpoint),
+                    BaseAddress = OtlpEndpoint.Resolve(string.IsNullOrEmpty(otlp.Endpoint) ? opt.Endpoint : otlp.Endpoint),
                     Timeout = otlp.Timeout ?? opt.Timeout,
                 };
 
