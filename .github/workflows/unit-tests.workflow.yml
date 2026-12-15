@@ -51,3 +51,13 @@ jobs:
         with:
           dotnet-version: 11.x
       - run: dotnet build KetPsi.Logging.Extensions.slnx -c Release
+
+  # Publishes the smoke app with Native AOT, fails on any trim/AOT warning, then runs it: both sinks, :json with a
+  # serializer context, masking, scopes and exceptions must reach an in-process OTLP listener.
+  aot:
+    needs: flow
+    if: needs.flow.outputs.should-run == 'true'
+    uses: ketpsi-net/Workflows/.github/workflows/dotnet-aot-smoke.yml@036ab0d0fe26be1f3cbb72139e39db92e6faa2c4 # v2
+    with:
+      runs-on: ubuntu-latest
+      project: tests/KetPsi.Extensions.Logging.AotSmoke/KetPsi.Extensions.Logging.AotSmoke.csproj
