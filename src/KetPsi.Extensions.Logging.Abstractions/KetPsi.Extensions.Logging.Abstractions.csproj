@@ -6,7 +6,7 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<IsAotCompatible>true</IsAotCompatible>
-		<Description>Core interfaces, compile-time interpolated string handlers, and types for KetPsi's zero-allocation logging framework. Bypasses standard object arrays and boxing to enable absolute zero-allocation structured logging in high-throughput .NET applications.</Description>
+		<Description>Structured logging for Microsoft.Extensions.Logging written as plain interpolated strings: logger.LogInformation($"Order {orderId:@OrderId}"). A source generator uses C# 12 interceptors to turn each call into allocation-free structured logging, with named properties, masking and JSON values, and no boxing or params object[]. Native AOT compatible. Includes the source generator.</Description>
 	</PropertyGroup>
 
 	

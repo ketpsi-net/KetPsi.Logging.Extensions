@@ -1,77 +1,94 @@
 # KetPsi.Extensions.Logging 🚀
 
 [![NuGet](https://img.shields.io/nuget/v/KetPsi.Extensions.Logging.Abstractions.svg)](https://www.nuget.org/packages/KetPsi.Extensions.Logging.Abstractions/)
-[![.NET](https://img.shields.io/badge/.NET-8.0%20%7C%209.0%20%7C%2010.0-purple.svg?style=flat-square)](https://dotnet.microsoft.com/)
+[![.NET](https://img.shields.io/badge/.NET-9.0%20%7C%2010.0%20%7C%2011.0-purple.svg?style=flat-square)](https://dotnet.microsoft.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 
-**KetPsi.Extensions.Logging** is a compile-time, zero-allocation structured logging engine for .NET. 
-
-It eliminates the tension between **Developer Experience (DX)** and **bare-metal runtime performance**. By pairing **C# 12 Interceptors** and **Roslyn Source Generators** with direct UTF-8 OS-stream writing, `KetPsi` allows you to write clean interpolated strings (`$"..."`) without breaking structured telemetry and without allocating memory on the heap.
-
-## The Problem
-
-Every .NET engineer knows the rule: **never use string interpolation in `ILogger` calls.**
+**KetPsi.Extensions.Logging** lets you write structured logs as plain interpolated strings, and turns each call into allocation-free structured logging at compile time.
 
 ```csharp
-// ❌ WRONG: Allocates strings, destroys structured keys, burns GC Gen0
+logger.LogInformation($"Order {orderId:@OrderId} for {customer:@Customer} total {amount:@Amount}");
+```
+
+It works with the standard `ILogger` from `Microsoft.Extensions.Logging`. A source generator uses C# 12 **interceptors** to replace each call site with generated code that hands the logger a strongly-typed struct: no `params object[]`, no boxing, and no message string built on the calling thread. The output is real structured logging, with named properties and an `{OriginalFormat}` template.
+
+## The problem
+
+Every .NET engineer learns the rule: **never use string interpolation in `ILogger` calls.**
+
+```csharp
+// ❌ Builds a string on every call and loses the structured properties
 logger.LogInformation($"Order {orderId} failed for user {userId}");
 
-// ⚠️ TEDIOUS: Manual parameter matching, easy to introduce mismatched bug counts
+// ⚠️ Structured, but the names and the arguments are matched by position, so they can drift apart
 logger.LogInformation("Order {OrderId} failed for user {UserId}", orderId, userId);
 
-// ⚠️ VERBOSE: High performance, but requires fragmented partial classes/methods
-[LoggerMessage(EventId = 1, Level = LogLevel.Information, Message = "Order {OrderId}...")]
+// ⚠️ Fast, but needs a partial method declared for every message
+[LoggerMessage(EventId = 1, Level = LogLevel.Information, Message = "Order {OrderId} failed for user {UserId}")]
 public static partial void LogOrderFailed(ILogger logger, string orderId, string userId);
 ```
 
-`KetPsi` replaces this compromise entirely.
+With KetPsi the first form is the right one. Each property name sits next to its value, so a template and its arguments can't get out of step:
+
+```csharp
+logger.LogInformation($"Order {orderId:@OrderId} failed for user {userId:@UserId}");
+```
 
 ---
 
-## Key Features
+## Key features
 
-- **Ergonomic String Interpolation:** Write natural `$"{value}"` syntax without string concatenation allocations.
-- **Explicit Structured Keys:** Set telemetry property names inline using the `@` prefix (`{orderId:@OrderId}`).
-- **Zero Boxing:** Native types (`int`, `Guid`, `DateTime`, etc.) remain on the stack.
-- **Inline Masking & Transformations:** Mask sensitive data (`:mask:4..8`) directly in the template with zero heap allocations.
-- **Inline Zero-Alloc JSON:** Serialize objects (`:json`) directly into native byte writers.
+- **Structured logging as interpolated strings.** Name a property inline with `@` (`{orderId:@OrderId}`). Without a name, it's taken from the expression: `{orderId}` is `orderId` and `{order.Id}` is `Id`.
+- **No boxing or per-call allocation.** Values are captured by an interpolated string handler into pooled buffers and read back as their own types.
+- **Masking in the template.** `{card:@Card:mask}` or `{card:@Card:mask:4..8}`. Masking fails closed: a range that would hide nothing masks the whole value.
+- **JSON in the template.** `{payload:@Payload:json}` serializes a value, using your `JsonSerializerContext` under Native AOT.
+- **Native AOT safe.** No runtime reflection. CI publishes and runs a Native AOT app on every change.
+- **Works with other logging providers.** Serilog, Application Insights or the OpenTelemetry SDK registered next to KetPsi's sinks still receive every value by name, plus `{OriginalFormat}`.
+- **No silent failures.** A log call the generator can't intercept fails the build (`KPL005`), instead of logging nothing.
 
-## Benchmark Comparison
+## Benchmarks
 
-Benchmark executed using **BenchmarkDotNet v0.14.0** on .NET 8 / 9 (x64) on Conolse logger:
+### Console
 
-| Method                                        | Mean       | Ratio | Gen0   | Allocated | Alloc Ratio |
-|:--------------------------------------------- |-----------:|------:|-------:|----------:|------------:|
-| Microsoft Standard LogInformation             |   518.4 ns |  1.11 | 0.0286 |     376 B |        1.07 |
-| Microsoft LoggerMessage SourceGen             |   472.0 ns |  1.01 | 0.0267 |     352 B |        1.00 |
-| **KetPsi Interpolated LogInformation**        | **254.1 ns** | **0.54** |      **-** |      **0 B** |    **0.00** |
-|                                               |            |       |        |           |             |
-| Microsoft Complex Log                         |   596.1 ns |  1.28 | 0.0381 |     504 B |        1.43 |
-| Microsoft Complex LoggerMessage               |   644.5 ns |  1.38 | 0.0362 |     480 B |        1.36 |
-| **KetPsi Complex Interpolated**               | **279.6 ns** | **0.60** |      **-** |      **0 B** |    **0.00** |
-|                                               |            |       |        |           |             |
-| Microsoft Complex With JSON                   | 1,036.3 ns |  2.22 | 0.0553 |     736 B |        2.09 |
-| Microsoft Complex LoggerMessage + JSON        |   940.6 ns |  2.01 | 0.0534 |     712 B |        2.02 |
-| **KetPsi Complex Interpolated + JSON**        | **532.9 ns** | **1.14** |      **-** |     **15 B\***|    **0.04** |
-|                                               |            |       |        |           |             |
-| Microsoft Scoped Logging                      |   628.0 ns |  1.34 | 0.0372 |     496 B |        1.41 |
-| **KetPsi Scoped Logging**                     | **340.8 ns** | **0.73** | 0.0052 |     74 B**|    **0.21** |
+KetPsi's console logger against Microsoft's (`AddConsole`), both writing to a null stream. The baseline is Microsoft's `[LoggerMessage]` source generator. BenchmarkDotNet 0.16, .NET 11.0.1, Intel Core i7-12700, Windows 11.
 
-> *\* Note: 15 B represents the benchmark test object instantiation; framework allocation is 0 B.*  
-> *\*\* Note: 74 B is the unavoidable .NET CLR `AsyncLocal` context-flow tax.*
+| Case | Microsoft template | Microsoft `[LoggerMessage]` | KetPsi interpolated |
+|---|---|---|---|
+| Two values | 504.2 ns, 376 B | 476.1 ns, 352 B | **371.7 ns, 0 B** |
+| Masked card number | 615.2 ns, 504 B | 574.6 ns, 480 B | **399.2 ns, 0 B** |
+| Masked card number and a JSON payload | 839.2 ns, 736 B | 930.6 ns, 712 B | **472.1 ns, 0 B** |
+| A scope around one log call | 586.7 ns, 496 B | – | **352.3 ns, 152 B** |
 
-And for the OpenTelemetry logger:
+For the Microsoft cases, the masked string and the JSON string are built before the call, as you would have to do without KetPsi. A KetPsi scope allocates one immutable node per scope; the log calls inside it allocate nothing. The benchmark code is in [tests/KetPsi.Extensions.Logging.Benchmarks](tests/KetPsi.Extensions.Logging.Benchmarks).
 
-| Method                                 | Mean          | Error       | StdDev     | Ratio  | RatioSD  | Gen0   | Gen1   | Allocated | Alloc Ratio |
-|----------------------------------------|--------------:|------------:|-----------:|-------:|---------:|-------:|-------:|----------:|------------:|
-| Microsoft Standard LogInformation      | 860.70 ns     | 13.031 ns   | 11.552 ns  |  1.00  |    0.02  | 0.0782 | 0.0381 |    1024 B |        1.00 |
-| **KetPsi Interpolated LogInformation** |  **39.10 ns** |**0.419 ns** |**0.350 ns**|**0.05**| **0.00** |**-**   | **-**  | **-**     |**0.00**     |
+### OpenTelemetry (OTLP)
+
+KetPsi's OTLP exporter against the OpenTelemetry SDK's (`OpenTelemetry.Exporter.OpenTelemetryProtocol` 1.18.0), both sending OTLP/HTTP protobuf to an OpenTelemetry Collector. Only runs where every record was delivered count. .NET 11.0.1, Intel Core i7-12700, Windows 11.
+
+Per log call, on the calling thread:
+
+| Case | Formatted message | OpenTelemetry SDK | KetPsi |
+|---|---|---|---|
+| Three named values | off | 188.9 ns, 170 B | 218.7 ns, **2 B** |
+| Three named values | on | 278.7 ns, 277 B | 274.7 ns, **2 B** |
+| Plain text, no values | off | 150.9 ns, 49 B | 181.0 ns, 81 B |
+
+Total CPU per delivered record, all threads included (three named values, about 16,000 records/s):
+
+| Formatted message | OpenTelemetry SDK | KetPsi |
+|---|---|---|
+| off | 877–1,052 ns, 196 B | 783–947 ns, 4.3 B |
+| on | 1,072–1,185 ns, 300 B | 903–938 ns, 6 B |
+
+KetPsi allocates almost nothing and uses about 10–20% less CPU per record in total. Its per-call time is similar or slightly higher, because it encodes protobuf on the calling thread, while the SDK does that work later on its export thread. Plain text without values isn't intercepted: it binds to Microsoft's own `LogInformation(string, params object[])`.
+
+The benchmark code, with the delivery checks and the collector setup, is in [tests/KetPsi.Extensions.Logging.OpenTelemetry.Benchmarks](tests/KetPsi.Extensions.Logging.OpenTelemetry.Benchmarks).
 
 ---
 
 ## Usage & Setup
 
-This package is typically consumed implicitly by the specific KetPsi logger implementations (Console, OpenTelemetry). However, you must enable C# 12 Interceptors in your `.csproj` to allow the Roslyn generator to hijack the log calls:
+This package is typically consumed implicitly by the specific KetPsi logger implementations (Console, OpenTelemetry). However, you must enable C# 12 Interceptors in your `.csproj` so the generator can intercept the log calls:
 
 ```xml
 <PropertyGroup>
@@ -85,15 +102,15 @@ This package is typically consumed implicitly by the specific KetPsi logger impl
 
 Build with the .NET 9 SDK (9.0.100) or later, or the .NET 11 SDK to target `net11.0`. The source generator needs Roslyn 4.12, which those SDKs include.
 
-Once configured, standard string interpolation is transformed into a zero-allocation operation:
+Once configured, interpolated log calls are intercepted:
 
 ```csharp
 logger.LogInformation($"Processed order {orderId:@OrderId} for customer {customerId:@CustomerId}");
 ```
 
-For configuring console logger read: [(ConsolseLogger configuration)](https://github.com/ketpsi-net/KetPsi.Logging.Extensions/tree/main/src/KetPsi.Extensions.Logging.Console)
+To configure the console logger, see [KetPsi.Extensions.Logging.Console](https://github.com/ketpsi-net/KetPsi.Logging.Extensions/tree/main/src/KetPsi.Extensions.Logging.Console).
 
-For configurting OpenTelemtery logger read: [(OpenTelemetryLogger configuration)](https://github.com/ketpsi-net/KetPsi.Logging.Extensions/tree/main/src/KetPsi.Extensions.Logging.OpenTelemetry)
+To configure the OpenTelemetry exporter, see [KetPsi.Extensions.Logging.OpenTelemetry](https://github.com/ketpsi-net/KetPsi.Logging.Extensions/tree/main/src/KetPsi.Extensions.Logging.OpenTelemetry).
 
 ## Syntax Guide
 
@@ -137,6 +154,28 @@ using (logger.StartScope($"Tenant: {tenantId:@TenantId}"))
 {
     logger.LogInformation("Processing tenant jobs...");
 }
+```
+
+### 5. Alignment and format strings
+
+Standard alignment and format strings work after the name:
+
+```csharp
+logger.LogInformation($"Total {amount:@Amount:N2} for {customer,-20:@Customer}");
+```
+
+---
+
+## Working with other logging providers
+
+KetPsi's sinks read the generated struct directly. Any other provider registered in the same `LoggerFactory`, such as Serilog, Application Insights or the OpenTelemetry SDK, reads the state as `IReadOnlyList<KeyValuePair<string, object?>>`, as it does for a Microsoft message template. It gets every value under its name, followed by `{OriginalFormat}`. Masked and `:json` values are passed as their rendered text, so no provider sees the raw value. Only those providers box the state.
+
+## Calls that can't be intercepted (`KPL005`)
+
+A source generator never sees another generator's output. A `logger.LogWarning($"...")` in a Razor `@code` block, or in any other generated source, can't be intercepted, so it would log nothing. The build reports it as error `KPL005`. Use a message template there instead:
+
+```csharp
+logger.LogWarning("Order {OrderId} failed", orderId);
 ```
 
 ## License

@@ -7,7 +7,7 @@
 		<Nullable>enable</Nullable>
 		<IsAotCompatible>true</IsAotCompatible>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-		<Description>A zero-allocation OpenTelemetry (OTLP) log exporter for .NET. Bypasses the official SDK to serialize logs directly into raw Protobuf bytes via a lock-free batcher, delivering 22x faster execution and zero GC pressure for extreme-throughput microservices.</Description>
+		<Description>An OpenTelemetry (OTLP/HTTP protobuf) log exporter for .NET that allocates almost nothing per log. Intercepted log calls are encoded straight to protobuf into recycled batch buffers and sent by dedicated export threads, with retries, authentication headers and Native AOT support. Measured against the OpenTelemetry SDK exporter: 2 B instead of 170-277 B allocated per call, and about 10-20% less total CPU per record.</Description>
 	</PropertyGroup>
 
 	<ItemGroup>

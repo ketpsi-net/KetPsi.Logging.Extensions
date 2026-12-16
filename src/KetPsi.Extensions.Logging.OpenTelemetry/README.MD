@@ -1,14 +1,20 @@
 # KetPsi.Extensions.Logging.OpenTelemetry 🌐
 
-The ultimate zero-allocation OpenTelemetry (OTLP) log exporter for extreme-throughput .NET microservices.
+An OpenTelemetry (OTLP/HTTP protobuf) log exporter for .NET that allocates almost nothing per log record.
 
-The official OpenTelemetry .NET SDK is robust, but under heavy load its object-oriented pipeline (creating `LogRecord` instances, queueing objects, background serialization) creates significant GC pressure.
+The OpenTelemetry .NET SDK creates a `LogRecord` object for each log, copies the values into it, and serializes the batch later on its export thread. Under load, those objects add up to steady GC pressure.
 
-**KetPsi.Extensions.Logging.OpenTelemetry** bypasses that pipeline: compile-time interception, exact Protobuf size calculation, and raw OTLP binary written into a lock-free byte batcher.
+**KetPsi.Extensions.Logging.OpenTelemetry** takes intercepted log calls and encodes each record straight to protobuf on the calling thread: it computes the exact encoded size, then writes the record into a reserved slice of a recycled 64 KB batch buffer. Batches go to the collector from two dedicated export threads.
 
-### Performance Gains
-* **22x Faster** execution time compared to the standard SDK.
-* **0 Bytes Allocated** per log on the hot path (down from ~1KB per log).
+### Performance
+
+Measured against the OpenTelemetry SDK's OTLP exporter (1.18.0), both sending to an OpenTelemetry Collector, with every record delivered (.NET 11, Intel Core i7-12700):
+
+* **2 B allocated per log call** on the calling thread, against 170–277 B for the SDK, and 4–6 B per delivered record end to end, against 196–300 B.
+* **About 10–20% less total CPU** per structured record, counting the SDK's export thread.
+* **Similar per-call time** (for example 274.7 ns against 278.7 ns), or slightly higher, because the protobuf encoding happens on the calling thread.
+
+The full tables are in the [repository README](https://github.com/ketpsi-net/KetPsi.Logging.Extensions#benchmarks), and the benchmark code is in [tests/KetPsi.Extensions.Logging.OpenTelemetry.Benchmarks](https://github.com/ketpsi-net/KetPsi.Logging.Extensions/tree/main/tests/KetPsi.Extensions.Logging.OpenTelemetry.Benchmarks).
 
 ## Installation
 
@@ -74,7 +80,7 @@ Configuration overrides the environment, and code overrides both (headers are me
 | Field | Source |
 |-------|--------|
 | `scope.name` | Logger category name (e.g. `Microsoft.AspNetCore.Routing.EndpointMiddleware`) |
-| `body` | **Rendered** message text |
+| `body` | **Rendered** message text, or the template when `IncludeFormattedMessage(false)` |
 | `attributes.{OriginalFormat}` | Message template when it differs from the body |
 | `attributes.logger` | Logger category (also in `scope.name`) |
 | `attributes.event.id` / `event.name` | `EventId` when present |
@@ -100,6 +106,10 @@ using (logger.StartScope($"{user:@user:json:indexed}"))
 
 Empty resource attribute keys are rejected (Elasticsearch-safe).
 
+### Formatted message
+
+By default the body is the rendered message, and the template is sent as the `{OriginalFormat}` attribute. With `IncludeFormattedMessage(false)`, or `Logging:OpenTelemetry:IncludeFormattedMessage` set to `false`, the body is the template and nothing is rendered on the calling thread. That's the OpenTelemetry SDK's default.
+
 ## Architecture
 
 ```
@@ -109,18 +119,18 @@ Empty resource attribute keys are rejected (Elasticsearch-safe).
 [ Roslyn Source Generator ]
                         │
                         ▼
-[ Protobuf size pre-calculation + Span write ]
+[ Exact protobuf size, then a write into a reserved slice of the batch buffer ]
                         │
                         ▼
-[ Lock-free batcher (per scope.name / category) ]
+[ Recycled 64 KB batch buffers (categories grouped into one ScopeLogs each) ]
                         │
                         ▼
-[ HTTP worker → OTLP/HTTP protobuf ]
+[ 2 export threads → queued batches coalesced into requests of up to ~1 MiB ]
 ```
 
 ## Delivery and troubleshooting
 
-Each batch is posted to the endpoint as one OTLP/HTTP protobuf request. As the OTLP specification describes, `429`, `502`, `503` and `504` responses and connection errors are retried up to three times with exponential backoff (starting at 1 s, honouring `Retry-After`, at most 30 s per wait). Any other non-success status, such as `400`, `401`, `404` or `413`, drops the batch.
+Two export threads send the queued batches. Each request carries every batch already queued, up to about 1 MiB, so a slow collector is not limited to one 64 KB batch per round trip, and a single batch is still sent at once. As the OTLP specification describes, `429`, `502`, `503` and `504` responses and connection errors are retried up to three times with exponential backoff (starting at 1 s, honouring `Retry-After`, at most 30 s per wait). Any other non-success status, such as `400`, `401`, `404` or `413`, drops the batch.
 
 The exporter cannot log its own failures through `ILogger`, because that would log into itself. Like the OpenTelemetry SDK, it reports them through an `EventSource` named `KetPsi-Extensions-Logging-OpenTelemetry`:
 

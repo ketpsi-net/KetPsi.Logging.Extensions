@@ -7,7 +7,7 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<IsAotCompatible>true</IsAotCompatible>
-		<Description>A hyper-optimized, zero-allocation console logger for .NET. Writes structured logs and interpolated strings directly to standard output streams without heap allocations, boxing, or garbage collection overhead.</Description>
+		<Description>A console logger for .NET that allocates nothing per intercepted log call. Formats Simple, Json or Systemd output as UTF-8 into reusable buffers and writes it from a background thread, configured with the standard Logging:Console settings.</Description>
 	</PropertyGroup>
 
 	<ItemGroup Condition="'$(TargetFramework)' == 'net9.0'">
